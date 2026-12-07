@@ -116,6 +116,7 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
         private const val CATEGORY_TEEN = 6
         private const val CATEGORY_ABOUT = 7
 
+        private const val KEY_HOME_REGIONS = HomeRegionCatalog.PREF_KEY_REGION_TABS
         private const val KEY_CACHE_LIMIT = "cache_limit"
         private const val KEY_MEDIA_CACHE_WRITE = "media_cache_write"
         private const val KEY_DEFAULT_START_PAGE = "default_start_page"
@@ -131,7 +132,6 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
         // 首页页签（动作型条目）：弹窗里调整显示/隐藏与顺序，落 HomeTabPrefs.KEY
         private const val KEY_HOME_TABS = "action_home_tabs"
         // 与 EdgeTabSwitch 同键（存储值"开/关"），默认开：卡片左右移到列表边缘切换顶部 tab
-        private const val KEY_HOME_REGIONS = HomeRegionCatalog.PREF_KEY_REGION_TABS
         private const val KEY_EDGE_TAB_SWITCH = EdgeTabSwitch.KEY
         // 与 FocusAutoSwitch 同键（存储值"开/关"），默认关：焦点移到侧栏/页签/设置分类上停留即切换（issue#161）
         private const val KEY_FOCUS_AUTO_SWITCH = FocusAutoSwitch.KEY
@@ -145,6 +145,8 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
         // 与 PlayerWakeFocusStore.STORE_KEY 同键；空=默认落播放/暂停
         private const val KEY_PLAYER_WAKE_FOCUS = PlayerWakeFocusStore.STORE_KEY
         private const val KEY_CCTV_LIVE_ENTRY = "cctv_live_entry"
+        // 广播入口开关（存储值"开/关"，默认关）：开启后侧栏出现广播按钮，进入网络收音机页
+        private const val KEY_RADIO_ENTRY = "radio_entry"
         private const val KEY_CCTV_VOD_ENTRY = "cctv_vod_entry"
         // 红果短剧入口开关（存储值"开/关"，默认关）：开启后侧栏功能区出现红果按钮；
         // 红果账号/设备身份与 B 站完全隔离（独立 DataStore + 独立网络栈）
@@ -452,7 +454,13 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
                 stored(UiScale.KEY_UI_SCALE, R.string.ui_scale, "100"),
                 stored(UiTextScale.KEY_UI_TEXT_SCALE, R.string.ui_text_size, "标准"),
                 stored(UiCardSize.KEY_UI_CARD_SIZE, R.string.ui_card_size, "标准"),
-                stored(KEY_IMAGE_QUALITY, R.string.image_quality, "中尺寸")
+                // 未手动设置过时实际生效档位由设备内存决定（ImageLoader.deviceDefaultImageQualityLevel），
+                // 默认显示必须与之一致，否则出现「显示中尺寸、实际低尺寸」的错位
+                stored(
+                    KEY_IMAGE_QUALITY,
+                    R.string.image_quality,
+                    if (ImageLoader.deviceDefaultImageQualityLevel() == 0) "低尺寸" else "中尺寸"
+                )
             ))
         )
 
@@ -554,6 +562,9 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
                 stored(KEY_CCTV_NATIVE_LIVE, R.string.cctv_native_live, "开"),
                 plain(KEY_X5_CORE, R.string.x5_core_replace, getString(R.string.x5_status_not_installed)),
                 stored(KEY_LIVE_ENTRY, R.string.live_entry, "关")
+            )),
+            SettingGroup(R.string.setting_group_radio, listOf(
+                stored(KEY_RADIO_ENTRY, R.string.radio_entry, "关", R.string.radio_entry_desc)
             )),
             SettingGroup(R.string.setting_group_tv_vod, listOf(
                 stored(KEY_CCTV_VOD_ENTRY, R.string.cctv_vod, "关"),
@@ -957,6 +968,10 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
             KEY_CCTV_LIVE_ENTRY -> toggle(key) {
                 appSettings.putStringBlocking(key, it)
                 (activity as? MainActivity)?.applyCctvLiveEntryVisibility()
+            }
+            KEY_RADIO_ENTRY -> toggle(key) {
+                appSettings.putStringBlocking(key, it)
+                (activity as? MainActivity)?.applyRadioEntryVisibility()
             }
             KEY_CCTV_NATIVE_LIVE -> toggle(key)
             KEY_CCTV_VOD_ENTRY -> toggle(key) {
@@ -1628,6 +1643,7 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
         applyStored(KEY_FOCUS_AUTO_SWITCH)
         applyStored(KEY_EXIT_DOUBLE_CONFIRM)
         applyStored(KEY_CCTV_LIVE_ENTRY)
+        applyStored(KEY_RADIO_ENTRY)
         applyStored(KEY_CCTV_NATIVE_LIVE)
         applyStored(KEY_CCTV_VOD_ENTRY)
         applyStored(KEY_CCTV_NATIVE_VOD)
@@ -2912,26 +2928,19 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
             tag = "homeRegionsChoice"
         )
         dialog.findViewById<View>(R.id.dialog_root)?.setOnClickListener { dialog.dismiss() }
-
         val titleView = dialog.findViewById<TextView>(R.id.top_title)
         val recyclerView = dialog.findViewById<RecyclerView>(R.id.recyclerView)
         titleView?.text = getString(R.string.setting_home_regions)
-
         val catalog = HomeRegionCatalog.entries
         val rids = catalog.map { it.rid }
         val names = catalog.map { getString(it.titleRes) }
         val selectedRids = HomeRegionCatalog.loadSelectedRids(appSettings).toMutableSet()
-
         val choiceAdapter = RegionMultiChoiceAdapter(
             rids = rids,
             names = names,
             selectedRids = selectedRids
         ) { rid, checked ->
-            if (checked) {
-                selectedRids.add(rid)
-            } else {
-                selectedRids.remove(rid)
-            }
+            if (checked) { selectedRids.add(rid) } else { selectedRids.remove(rid) }
             appSettings.putStringSetAsync(
                 HomeRegionCatalog.PREF_KEY_REGION_TABS,
                 selectedRids.map(Int::toString).toSet()
@@ -2939,7 +2948,6 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
             appEventHub.dispatch(AppEventHub.Event.HomeRegionsChanged)
             updateInfo(KEY_HOME_REGIONS, "${selectedRids.size}/${rids.size}")
         }
-
         val dialogLayoutManager = createExtraSpaceLayoutManager(
             resources.getDimensionPixelSize(R.dimen.px100)
         )
@@ -2953,11 +2961,8 @@ class SettingsFragment : BaseFragment<FragmentSettingsBinding>(), OnBackPressedH
                 )
             )
         }
-
         dialog.setOnShowListener {
-            recyclerView?.post {
-                choiceAdapter.requestInitialFocus(recyclerView)
-            }
+            recyclerView?.post { choiceAdapter.requestInitialFocus(recyclerView) }
         }
         dialog.show()
     }

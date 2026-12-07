@@ -17,6 +17,7 @@ import com.myblbl.R
 import com.myblbl.databinding.FragmentDynamicBinding
 import com.myblbl.event.AppEventHub
 import com.myblbl.model.user.FollowingModel
+import com.myblbl.model.video.Owner
 import com.myblbl.model.video.VideoModel
 import com.myblbl.network.session.SessionStateRepository
 import com.myblbl.core.ui.base.BaseFragment
@@ -28,7 +29,7 @@ import android.os.SystemClock
 import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.common.log.PagePerfLogger
 import com.myblbl.ui.fragment.main.MainTabFocusTarget
-import com.myblbl.feature.detail.UserSpaceFragment
+import com.myblbl.ui.dialog.OwnerDetailDialog
 import com.myblbl.feature.settings.SignInFragment
 import com.myblbl.ui.activity.MainActivity
 import com.myblbl.core.ui.layout.WrapContentGridLayoutManager
@@ -88,6 +89,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private var latestInitialRequestStartMs = 0L
     private var lastRenderedVideoSignature: String = ""
     private var pendingInitialVideoFocusAfterFirstDraw = false
+    private var ownerDetailDialog: OwnerDetailDialog? = null
 
     override fun getViewBinding(
         inflater: LayoutInflater,
@@ -203,12 +205,34 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     }
 
     /**
-     * 长按 UP 条目打开其空间页（issue#158）。点击（短按 OK）保持官网同款的筛选动态
-     * 语义不变；返回时焦点由 MainActivity 的弹出锚点恢复到长按的那一条。
+     * 长按 UP 条目弹出其主页弹窗（[OwnerDetailDialog]）。点击（短按 OK）保持官网同款的筛选动态
+     * 语义不变；弹窗关闭后焦点回到原 UP 条目。
      */
     private fun onUpLongClick(up: FollowingModel) {
-        if (up.mid > 0L) {
-            openInHostContainer(UserSpaceFragment.newInstance(up.mid))
+        if (up.mid <= 0L || !isAdded) return
+        ownerDetailDialog?.dismiss()
+        ownerDetailDialog = OwnerDetailDialog(
+            context = requireContext(),
+            owner = Owner(
+                mid = up.mid,
+                name = up.uname,
+                face = up.face,
+                officialVerify = up.officialVerify
+            ),
+            onPlayVideo = { video, playQueue ->
+                VideoRouteNavigator.openVideo(
+                    context = requireContext(),
+                    video = video,
+                    playQueue = playQueue
+                )
+            }
+        ).apply {
+            setOnDismissListener {
+                if (ownerDetailDialog === this) {
+                    ownerDetailDialog = null
+                }
+            }
+            show()
         }
     }
 
@@ -901,6 +925,8 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     }
 
     override fun onDestroyView() {
+        ownerDetailDialog?.dismiss()
+        ownerDetailDialog = null
         videoFocusController?.release()
         videoFocusController = null
         super.onDestroyView()

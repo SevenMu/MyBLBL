@@ -41,7 +41,7 @@ class LanLogServer(private val context: Context) {
     companion object {
         private const val INDEX_ASSET_PATH = "lan_log/index.html"
         private const val SNAPSHOT_DIR_NAME = "logs"
-        private const val SNAPSHOT_PREFIX = "MyBLBL_log_"
+        private const val SNAPSHOT_PREFIX = "mytvb_log_"
         // 旧版导出前缀，白名单仍放行以便下载历史快照
         private const val LEGACY_SNAPSHOT_PREFIX = "myblbl_log_"
         private const val SOCKET_TIMEOUT_MS = 10_000
@@ -273,7 +273,7 @@ class LanLogServer(private val context: Context) {
     /** 崩溃日志白名单：AppLog 管理的 crash_logs 目录 + 旧版 debug.txt。 */
     private fun listCrashFiles(): List<File> = AppLog.getCrashLogFiles()
 
-    /** 快照白名单：外部私有目录 logs/ 下 MyBLBL_log_*.txt（含旧版 myblbl_log_ 前缀）。 */
+    /** 快照白名单：外部私有目录 logs/ 下 mytvb_log_*.txt（含旧版 myblbl_log_ 前缀）。 */
     private fun listSnapshotFiles(): List<File> {
         val dir = File(context.getExternalFilesDir(null), SNAPSHOT_DIR_NAME)
         return runCatching {

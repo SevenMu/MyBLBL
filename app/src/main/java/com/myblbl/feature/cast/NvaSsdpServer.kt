@@ -158,7 +158,7 @@ internal class NvaSsdpServer(
         runCatching {
             val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             multicastLock =
-                wifi?.createMulticastLock("myblbl-nva")?.apply {
+                wifi?.createMulticastLock("mytvb-nva")?.apply {
                     setReferenceCounted(false)
                     acquire()
                 }

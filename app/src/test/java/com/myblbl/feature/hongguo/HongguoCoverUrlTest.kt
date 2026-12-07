@@ -2,6 +2,7 @@ package com.myblbl.feature.hongguo
 
 import com.myblbl.feature.hongguo.net.HongguoCoverUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -61,5 +62,30 @@ class HongguoCoverUrlTest {
         val sign = "https://p3-reading-sign.fqnovelpic.com/novel-pic/$md5~tplv-x:400:0.heic?s=1"
         val once = HongguoCoverUrl.rewrite(sign)
         assertEquals(once, HongguoCoverUrl.rewrite(once))
+    }
+
+    /** 显式宽度档（列表小卡 240 / 详情 480）：签名域与公开域两路都按 width 出模板。 */
+    @Test
+    fun rewriteHonorsRequestedWidth() {
+        val sign = "https://p3-reading-sign.fqnovelpic.com/novel-pic/$md5~tplv-x:400:0.heic?s=1"
+        assertEquals(
+            "https://p3-novel.byteimg.com/novel-pic/$md5~tplv-shrink:240:0.webp",
+            HongguoCoverUrl.rewrite(sign, 240)
+        )
+        val pub = "https://p3-novel.byteimg.com/novel-pic/$md5~tplv-shrink:640:0.webp"
+        assertEquals(
+            "https://p3-novel.byteimg.com/novel-pic/$md5~tplv-shrink:480:0.webp",
+            HongguoCoverUrl.rewrite(pub, 480)
+        )
+    }
+
+    /** 解码上限只救 640 档：小档返回 0 走原 720 兜底（行为与缓存键不变），640 档给 1280 保证原尺寸解码。 */
+    @Test
+    fun decodeMaxSideGuardLargeTierOnly() {
+        assertEquals(0, HongguoCoverUrl.decodeMaxSide(240))
+        assertEquals(0, HongguoCoverUrl.decodeMaxSide(480))
+        assertEquals(1280, HongguoCoverUrl.decodeMaxSide(640))
+        // 640 档原图最长边 914（640 宽竖版高自适应），上限必须 ≥914 才不会被降采样
+        assertTrue(914 <= HongguoCoverUrl.decodeMaxSide(640))
     }
 }

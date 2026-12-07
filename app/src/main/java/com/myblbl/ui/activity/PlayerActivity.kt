@@ -256,9 +256,11 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         private fun isSameVideo(left: VideoModel, right: VideoModel): Boolean {
             return when {
                 left.playbackEpId > 0L && right.playbackEpId > 0L -> left.playbackEpId == right.playbackEpId
+                // 多P稿件所有分P共用 bvid，必须用 cid 区分；否则点 P2 会被当成 P1，
+                // 播放队列从 P1 之后截断（issue#181 详情页分P入口接回后暴露）
+                left.cid > 0L && right.cid > 0L -> left.cid == right.cid
                 left.bvid.isNotBlank() && right.bvid.isNotBlank() -> left.bvid == right.bvid
                 left.aid > 0L && right.aid > 0L -> left.aid == right.aid
-                left.cid > 0L && right.cid > 0L -> left.cid == right.cid
                 else -> left.title == right.title && left.coverUrl == right.coverUrl
             }
         }
@@ -1078,7 +1080,9 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             isEpisodeAllowed = { episode -> !isEpisodeBlockedByMinorProtection(episode) }
         )
         relatedAdapter = VideoAdapter(
-            itemWidthPx = (resources.displayMetrics.widthPixels / 5).coerceAtLeast(1)
+            itemWidthPx = (resources.displayMetrics.widthPixels / 5).coerceAtLeast(1),
+            // 推荐列表叠播放器深底，标题恒浅色（issue#176）
+            darkSurface = true
         )
         relatedAdapter.setOnItemClickListener { _, item ->
             if (isVideoBlockedByMinorProtection(item)) {
@@ -2205,6 +2209,12 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         videoFrameHeartbeat.stop()
         cdnAdaptiveSchedulerHost?.stop()
         cdnAdaptiveSchedulerHost = null
+        // 归还池前先让 playerView 与播放器脱钩：destroy() 只摘 playerView 自己的
+        // componentListener，控制栏经 setPlayer 挂上的 componentListener 仍在——池化
+        // player 存活期间（45s 后才 release）会经 listeners → controlView.mContext
+        // 钉住已销毁的 Activity（真机 heap dump 实证）。setPlayer(null) 只移除
+        // listener、解绑 surface 并刷新空态 UI，不 release 池化实例，不影响复用。
+        playerView.setPlayer(null)
         playerView.destroy()
         playerView.stopDanmaku()
         // player 归还共享池前恢复空降静音的原音量，避免静音态串到下一个会话

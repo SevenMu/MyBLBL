@@ -26,7 +26,7 @@ import com.myblbl.model.video.HistoryListResponse
 import com.myblbl.model.video.LaterWatchWrapper
 import com.myblbl.model.video.RegionVideoListWrapper
 import com.myblbl.model.video.UserDynamicResponse
-import com.myblbl.model.video.AllDynamicResponse
+import com.myblbl.model.video.DynamicFeedResponse
 import com.myblbl.model.video.GetVideoByChannelWrapper
 import com.myblbl.model.player.OnlineTotalModel
 import com.myblbl.model.player.PgcV2Result
@@ -43,7 +43,6 @@ import com.myblbl.model.interaction.InteractionInfo
 import com.myblbl.model.interaction.InteractionModel
 import com.myblbl.model.search.SearchAllResponseData
 import com.myblbl.model.series.CheckUserSeriesResult
-import com.myblbl.model.series.EpPageResult
 import com.myblbl.model.series.EpisodesDetailModel
 import com.myblbl.model.series.FollowSeriesResult
 import com.myblbl.model.series.MyFollowingResponseWrapper
@@ -58,7 +57,6 @@ import com.myblbl.network.response.GetAllSeriesWrapper
 import com.myblbl.network.response.GetLaneWrapper
 import com.myblbl.network.response.ListDataModel
 import com.myblbl.network.response.PlayerInfoDataWrapper
-import com.myblbl.model.video.UpDynamicFeedResponse
 import okhttp3.ResponseBody
 import retrofit2.http.*
 
@@ -143,20 +141,23 @@ interface ApiService {
         @Query("web_location") webLocation: String = "333.999"
     ): BaseResponse<SeasonArchivesResponse>
 
-    @GET("x/polymer/web-dynamic/desktop/v1/feed/video")
+    /** 全部关注动态（网页版 v1，带 listOnlyfans 特性才能下发充电专属视频；登录态 Cookie 鉴权）。 */
+    @GET("x/polymer/web-dynamic/v1/feed/all")
     suspend fun getAllDynamic(
-        @Query("page") page: Int,
-        @Query("offset") offset: Long? = null
-    ): BaseResponse<AllDynamicResponse>
+        @Query("type") type: String = "video",
+        @Query("timezone_offset") timezoneOffset: Int = -480,
+        @Query("platform") platform: String = "web",
+        @Query("features") features: String = DYNAMIC_V1_ALL_FEATURES,
+        @Query("web_location") webLocation: String = "333.1365",
+        @Query("page") page: Int = 1,
+        @Query("offset") offset: String? = null
+    ): BaseResponse<DynamicFeedResponse>
 
-    /** 单 UP 动态流（issue#151）：含投稿视频+动态视频（同为 DYNAMIC_TYPE_AV），
-     *  免 WBI 签名；翻页 page+offset 游标，返回 polymer 嵌套结构由映射层转 VideoModel */
-    @GET("x/polymer/web-dynamic/desktop/v1/feed/space")
+    /** 单 UP 动态流（网页版 v1，经 WBI + dm_img 签名并带 listOnlyfans 特性，含投稿/充电专属/动态视频）。 */
+    @GET("x/polymer/web-dynamic/v1/feed/space")
     suspend fun getUpDynamicFeed(
-        @Query("host_mid") hostMid: Long,
-        @Query("page") page: Int,
-        @Query("offset") offset: Long? = null
-    ): BaseResponse<UpDynamicFeedResponse>
+        @QueryMap params: Map<String, String>
+    ): BaseResponse<DynamicFeedResponse>
 
     @GET("x/space/wbi/acc/info")
     suspend fun getUserSpace(@QueryMap params: Map<String, String>): BaseResponse<UserSpaceInfo>
@@ -593,14 +594,6 @@ interface ApiService {
         @Query("season_id") seasonId: Long
     ): Base2Response<SeasonSectionResult>
 
-    /** 剧集分页详情：按分区分页返回剧集条目（含 season/section 缺失的 bvid/cid 播放身份）。 */
-    @GET("pgc/view/web/ep/page")
-    suspend fun getEpPage(
-        @Query("season_id") seasonId: Long,
-        @Query("section_id") sectionId: Long,
-        @Query("page_index") pageIndex: Int = 0
-    ): Base2Response<EpPageResult>
-
     @GET("pgc/season/web/related/recommend")
     suspend fun getRelatedRecommend(
         @Query("season_id") seasonId: Long
@@ -696,4 +689,14 @@ interface ApiService {
     @FormUrlEncoded
     @POST("https://passport.bilibili.com/x/passport-tv-login/qrcode/poll")
     suspend fun pollTvQrCode(@FieldMap params: Map<String, String>): BaseResponse<TvPollData>
+
+    companion object {
+        /** 网页版 v1 全部动态 features（含 listOnlyfans + onlyfansAssetsV2 才能下发充电专属视频）。 */
+        const val DYNAMIC_V1_ALL_FEATURES =
+            "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete"
+
+        /** 网页版 v1 单 UP 空间动态 features（含 listOnlyfans + onlyfansAssetsV2）。 */
+        const val DYNAMIC_V1_SPACE_FEATURES =
+            "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,decorationCard,commentsNewVersion,onlyfansAssetsV2,ugcDelete,onlyfansQaCard"
+    }
 }

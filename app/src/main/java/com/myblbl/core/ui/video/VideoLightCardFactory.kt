@@ -27,7 +27,7 @@ import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.common.log.VideoCardPerfLogger
 import com.myblbl.core.ui.base.UiScale
 import com.myblbl.core.ui.base.UiTextScale
-import pl.droidsonroids.gif.GifDrawable
+import com.myblbl.core.ui.view.PlayingEqualizerDrawable
 import kotlin.math.ceil
 
 /**
@@ -688,15 +688,30 @@ class VideoCardTextLayerView @JvmOverloads constructor(
 ) : View(context, attrs) {
 
     private var metrics = LightCardMetrics.get(context)
-    // 标题/UP主行随主题文字色（issue#144：写死 R.color.textColor 在白主题下白底白字不可见）
-    private val defaultTitleColor =
+    // 标题/UP主行随主题文字色（issue#144：写死 R.color.textColor 在白主题下白底白字不可见）；
+    // 深色浮层（播放器内推荐面板）按 applySurfaceColors 覆写为恒浅色（issue#176）
+    private var defaultTitleColor =
         resolveThemedTextColor(context, android.R.attr.textColorPrimary, fallback = 0xFFEEEEEE.toInt())
-    private val ownerTextColor =
+    private var ownerTextColor =
         resolveThemedTextColor(context, android.R.attr.textColorSecondary, fallback = 0xFFCCCCCC.toInt())
     // 聚焦卡整卡铺 ?attr/colorControlHighlight 彩色底，文字恒白保证对比（对齐主钮白字惯例）
     private val focusedTextColor = 0xFFFFFFFF.toInt()
     private val lightTheme = isLightTheme(context)
+    // 聚焦底是否为亮实色（经典/白/粉的 colorControlHighlight=#FB7299 实色粉；蓝黑紫红为半透明紫）：
+    // 亮实色聚焦底上推荐理由/已关注橙字不可读 → 聚焦切「白字+暗胶囊底」（经典主题实测 issue#179 追注）
+    private val highlightSolidLight = run {
+        val tv = TypedValue()
+        if (!context.theme.resolveAttribute(androidx.appcompat.R.attr.colorControlHighlight, tv, true)) false
+        else {
+            val c = tv.data
+            val alpha = c ushr 24 and 0xFF
+            val lum = (0.299 * (c shr 16 and 0xFF) + 0.587 * (c shr 8 and 0xFF) + 0.114 * (c and 0xFF)) / 255.0
+            alpha == 0xFF && lum > 0.5
+        }
+    }
     private var assets = TextLayerAssets.get(context, metrics, ownerTextColor)
+    // assets 当前 tint（UP图标跟随UP主行文字色：聚焦恒白/未聚焦主题色，applyFocusTextColor 切换）
+    private var assetsTint = ownerTextColor
     private val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = defaultTitleColor
         textSize = metrics.titleTextSize
@@ -749,13 +764,11 @@ class VideoCardTextLayerView @JvmOverloads constructor(
 
     private val titleScrollRunnable = Runnable { tickTitleScroll() }
 
-    // “正在播放” GIF 动画。GIF 在自定义 Canvas 绘制模式下默认只画首帧，
-    // 这里持有 GifDrawable 并通过它的帧回调驱动重绘，让动图真正动起来。
-    private var playingDrawable: GifDrawable? = null
+    // “正在播放”手绘波形动效：挂 callback 驱动自定义 Canvas 逐帧重绘。
+    private var playingDrawable: PlayingEqualizerDrawable? = null
     private val playingAnimCallback by lazy {
         object : Drawable.Callback {
             override fun invalidateDrawable(d: Drawable) {
-                // GIF 每推进一帧会回调这里，触发 View 重绘以画出下一帧。
                 invalidate()
             }
 
@@ -764,20 +777,19 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         }
     }
 
-    private fun ensurePlayingDrawable(): GifDrawable? {
+    private fun ensurePlayingDrawable(): PlayingEqualizerDrawable {
         playingDrawable?.let { return it }
-        val d = runCatching { GifDrawable(resources, R.drawable.playing) }.getOrNull() ?: return null
+        val d = PlayingEqualizerDrawable.fromThemeAccent(context)
         d.callback = playingAnimCallback
         playingDrawable = d
         return d
     }
 
     private fun updatePlayingAnimation() {
-        val d = ensurePlayingDrawable()
         if (playing && isAttachedToWindow) {
-            d?.start()
+            ensurePlayingDrawable().start()
         } else {
-            d?.stop()
+            playingDrawable?.stop()
         }
     }
 
@@ -829,6 +841,22 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         invalidate()
     }
 
+    /**
+     * 深色浮层与普通页面间复用时刷新文字色（issue#176）：白/粉主题下主题解析出的
+     * 深色文字叠播放器深底不可见，播放器内推荐面板传恒浅色，普通页面传主题解析色。
+     * 共享池 holder 跨页复用，调用方需在每次 bind 时刷新；色未变时直接跳过。
+     */
+    fun applySurfaceColors(titleColor: Int, ownerColor: Int) {
+        if (defaultTitleColor == titleColor && ownerTextColor == ownerColor) return
+        defaultTitleColor = titleColor
+        ownerTextColor = ownerColor
+        titlePaint.color = titleColor
+        ownerPaint.color = ownerColor
+        assets = TextLayerAssets.get(context, metrics, ownerColor)
+        assetsTint = ownerColor
+        invalidate()
+    }
+
     /** 密度/档位漂移自愈（issue#102），同 [VideoCoverMetaOverlayView.applyMetrics]。 */
     internal fun applyMetrics(next: LightCardMetrics) {
         if (next === metrics) return
@@ -837,6 +865,7 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         ownerPaint.textSize = next.ownerTextSize
         badgeTextPaint.textSize = next.badgeTextSize
         assets = TextLayerAssets.get(context, next, ownerTextColor)
+        assetsTint = ownerTextColor
         setTitleScrollEnabled(false)
         clearTitleCache()
         invalidate()
@@ -932,18 +961,28 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         // 走 isCardFocused()，同样 O(1)，覆盖复用/时序导致的漏通知
         val nextTitle = if (focused) focusedTextColor else titleColor
         val nextOwner = if (focused) focusedTextColor else ownerTextColor
-        // UP行标签（推荐理由/已关注）仅浅色主题聚焦时切换：亮/粉底上橙字不可读（白主题实测）→
-        // 白字+暗胶囊底；深色主题聚焦底上橙字本就可读（用户实测），保持原色不变（issue#161 追加）
-        val badgeNeedsFocusSwap = focused && lightTheme
+        // UP行标签（推荐理由/已关注）仅聚焦底亮实色时切换：亮/粉底上橙字不可读（白主题实测、
+        // 经典主题壁纸聚焦同款实色粉底同病，2026-12-04 用户反馈）→ 白字+暗胶囊底；
+        // 深色主题聚焦底（半透明紫）上橙字本就可读（用户实测），保持原色不变（issue#161 追加）
+        val badgeNeedsFocusSwap = focused && (lightTheme || highlightSolidLight)
         val nextBadgeText = if (badgeNeedsFocusSwap) focusedTextColor else badgeAccentColor
         val nextBadgeFill = if (badgeNeedsFocusSwap) badgeFillColorFocused else badgeFillColorNormal
+        // UP图标跟随UP主行文字色：白/粉等浅色主题聚焦时粉底上原深色图标不协调 → 聚焦恒白、
+        // 未聚焦回主题色（用户反馈 2026-12-04）；get 按 tintColor 缓存，切换仅查缓存无位图重建
+        val nextAssetsTint = nextOwner
+        val assetsTintChanged = assetsTint != nextAssetsTint
         if (titlePaint.color != nextTitle || ownerPaint.color != nextOwner ||
-            badgeTextPaint.color != nextBadgeText || badgeFillPaint.color != nextBadgeFill
+            badgeTextPaint.color != nextBadgeText || badgeFillPaint.color != nextBadgeFill ||
+            assetsTintChanged
         ) {
             titlePaint.color = nextTitle
             ownerPaint.color = nextOwner
             badgeTextPaint.color = nextBadgeText
             badgeFillPaint.color = nextBadgeFill
+            if (assetsTintChanged) {
+                assetsTint = nextAssetsTint
+                assets = TextLayerAssets.get(context, metrics, nextAssetsTint)
+            }
             invalidate()
         }
     }
@@ -964,14 +1003,9 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         if (playing) {
             val iconSize = lineHeight.coerceAtMost(metrics.titleIconFallbackSize)
             val iconTop = ((lineHeight - iconSize) / 2f).coerceAtLeast(0f)
-            val d = playingDrawable
-            if (d != null) {
-                d.setBounds(0, iconTop.toInt(), iconSize, (iconTop + iconSize).toInt())
-                d.draw(canvas)
-            } else {
-                // GIF 解码失败时退化到静态首帧 Bitmap
-                canvas.drawBitmap(assets.playingIcon(), null, RectF(0f, iconTop, iconSize.toFloat(), iconTop + iconSize), null)
-            }
+            val d = ensurePlayingDrawable()
+            d.setBounds(0, iconTop.toInt(), iconSize, (iconTop + iconSize).toInt())
+            d.draw(canvas)
             iconSpace = (iconSize + metrics.playingIconMarginEnd).toFloat()
         }
         lines.forEachIndexed { index, line ->
@@ -1251,18 +1285,6 @@ class VideoCardTextLayerView @JvmOverloads constructor(
         val ownerIcon: Bitmap,
         private val historyIcons: MutableMap<Int, Bitmap> = mutableMapOf()
     ) {
-        private var playingIconCache: Bitmap? = null
-
-        fun playingIcon(): Bitmap {
-            playingIconCache?.let { return it }
-            return loadBitmap(
-                context = context,
-                resId = R.drawable.playing,
-                width = metrics.titleIconFallbackSize,
-                height = metrics.titleIconFallbackSize
-            ).also { playingIconCache = it }
-        }
-
         fun historyDevice(resId: Int): Bitmap? {
             if (resId == 0) return null
             historyIcons[resId]?.let { return it }
@@ -1310,12 +1332,6 @@ class VideoCardTextLayerView @JvmOverloads constructor(
                 val drawable = ContextCompat.getDrawable(context, resId)?.mutate()
                     ?: return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 drawable.setTint(tintColor)
-                return drawable.toBitmap(width, height)
-            }
-
-            private fun loadBitmap(context: Context, resId: Int, width: Int, height: Int): Bitmap {
-                val drawable = ContextCompat.getDrawable(context, resId)
-                    ?: return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                 return drawable.toBitmap(width, height)
             }
 

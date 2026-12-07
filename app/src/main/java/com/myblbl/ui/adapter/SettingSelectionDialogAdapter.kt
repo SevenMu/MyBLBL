@@ -2,6 +2,8 @@ package com.myblbl.ui.adapter
 
 import com.myblbl.core.ui.video.resolveThemedTextColor
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup

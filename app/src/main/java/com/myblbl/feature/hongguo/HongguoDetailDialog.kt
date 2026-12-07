@@ -18,6 +18,7 @@ import com.myblbl.core.ui.decoration.GridSpacingItemDecoration
 import com.myblbl.core.ui.focus.FocusAutoSwitch
 import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.databinding.DialogHongguoDetailBinding
+import com.myblbl.feature.hongguo.net.HongguoCoverUrl
 import com.myblbl.feature.hongguo.net.HongguoWeb
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -142,11 +143,14 @@ class HongguoDetailDialog(
             applyAdaptiveHeight(h.episodeCount, pages)
         }
         if (h.cover.isNotBlank()) {
+            // 红果封面是照片类 webp（列表卡同批图已走 RGB_565），480×686 的 ARGB_8888 单张 1.3MB 是图片缓存里最大的图，改 565 减半
             ImageLoader.load(
                 imageView = binding.imageCover,
-                url = h.cover,
+                // 左海报固定 px240 宽，480 档已 2 倍余量（shrink 只缩不放）
+                url = HongguoCoverUrl.rewrite(h.cover, 480),
                 placeholder = R.drawable.default_video,
-                error = R.drawable.default_video
+                error = R.drawable.default_video,
+                rgb565 = true
             )
         }
     }
@@ -214,9 +218,11 @@ class HongguoDetailDialog(
                 ).filterNotNull().joinToString(" · ")
                 ImageLoader.load(
                     imageView = binding.imageCover,
-                    url = d.drama.cover,
+                    // 左海报固定 px240 宽，480 档已 2 倍余量（shrink 只缩不放）
+                    url = HongguoCoverUrl.rewrite(d.drama.cover, 480),
                     placeholder = R.drawable.default_video,
-                    error = R.drawable.default_video
+                    error = R.drawable.default_video,
+                    rgb565 = true
                 )
                 refreshButtons()
                 refreshWatchingText()
@@ -267,9 +273,11 @@ class HongguoDetailDialog(
         ).filterNotNull().joinToString(" · ")
         ImageLoader.load(
             imageView = binding.imageCover,
-            url = d.drama.cover.ifBlank { hint?.cover.orEmpty() },
+            // 左海报固定 px240 宽，480 档已 2 倍余量（shrink 只缩不放）
+            url = HongguoCoverUrl.rewrite(d.drama.cover.ifBlank { hint?.cover.orEmpty() }, 480),
             placeholder = R.drawable.default_video,
-            error = R.drawable.default_video
+            error = R.drawable.default_video,
+            rgb565 = true
         )
         binding.recyclerPageChips.visibility = View.GONE
         binding.buttonPlay.isEnabled = false

@@ -102,6 +102,9 @@ android {
         debug {
             ndk {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+                // 本地模拟器测 ARM 转译用（X5 内核只有 arm 核心包）：./gradlew assembleDebug -PdebugAbis=arm64-v8a 只保留指定 ABI
+                findProperty("debugAbis")?.toString()?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+                    ?.let { abiFilters.retainAll(it.toSet()) }
             }
         }
 
@@ -114,6 +117,13 @@ android {
             )
             ndk {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                // 可选追加 ABI（逗号分隔）：仅用于本地在 x86_64 模拟器上测 release 包，
+                // 如 ./gradlew assembleRelease -PextraAbis=x86_64；正式发版不传参，内容不变
+                findProperty("extraAbis")?.toString()
+                    ?.split(',')
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?.let { abiFilters += it }
             }
         }
     }
@@ -347,6 +357,7 @@ dependencies {
     implementation("com.google.zxing:core:3.5.2")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     // 纯 JVM 单测中 stub Context 等含 final 方法的 Android 类（mockable jar 无法被子类覆写）
     testImplementation("org.mockito:mockito-core:5.14.2")
     // 纯 JVM 单测用真 org.json（android.jar 里的 org.json 是抛异常的 stub）

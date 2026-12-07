@@ -2,6 +2,8 @@ package com.myblbl.feature.search.view
 
 import com.myblbl.core.ui.video.resolveThemedTextColor
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.annotation.SuppressLint
 import android.content.Context
 import android.os.SystemClock

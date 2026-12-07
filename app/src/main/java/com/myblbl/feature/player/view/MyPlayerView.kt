@@ -45,7 +45,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import com.myblbl.R
 import com.myblbl.core.common.log.AppLog
-import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.model.dm.DmMaskRepository
 import com.myblbl.model.dm.DmModel
 import com.myblbl.model.player.VideoSnapshotData
@@ -110,9 +109,7 @@ class MyPlayerView @JvmOverloads constructor(
         private const val KEYCODE_SYSTEM_NAVIGATION_LEFT_COMPAT = 282
         private const val KEYCODE_SYSTEM_NAVIGATION_RIGHT_COMPAT = 283
         private const val STARTUP_BUFFERING_INDICATOR_DELAY_MS = 700L
-        // 评论面板分屏（issue#150）：小窗宽度占比与过渡时长（时长对齐评论面板右缘抽屉动画 200ms）。
-        // 占比 0.61：评论面板宽≈38.5% 屏宽（px740/1920 基准，UiScale 等比），仅留 ~0.5% 缝隙
-        private const val COMMENT_SPLITSCREEN_WIDTH_RATIO = 0.61f
+        // 评论面板分屏（issue#150）：小窗过渡时长对齐评论面板右缘抽屉动画 200ms
         private const val COMMENT_SPLITSCREEN_ANIM_DURATION_MS = 200L
         // 对齐 blbl DEFAULT_BUFFERING_OVERLAY_SHOW_DELAY_MS：播放中 BUFFERING 满 1s
         // 才弹遮罩，seek 后几百 ms 的正常缓冲不打扰画面（原 150ms 近乎立弹）
@@ -122,7 +119,9 @@ class MyPlayerView @JvmOverloads constructor(
         private const val SHUTTER_TIMEOUT_MS = 8_000L
         private const val MASK_GEOMETRY_LOG_INTERVAL_MS = 2_000L
         private const val RESUME_HINT_MARGIN_START_DP = 28
-        private const val RESUME_HINT_MARGIN_BOTTOM_DP = 22
+        // 底部留白须让过左下角「N人正在看」浮层（贴底 px3~10 + 高 px32 ≈ 顶到 42dip），否则画质切换/
+        // 续播提示会与人数文本重叠
+        private const val RESUME_HINT_MARGIN_BOTTOM_DP = 48
         private const val QUALITY_SWITCHING_HINT_TIMEOUT_MS = 8000L
         private const val QUALITY_SWITCHED_CONFIRM_MS = 3000L
         private const val RESUME_HINT_CONTROLLER_OFFSET_DP = 130
@@ -145,7 +144,7 @@ class MyPlayerView @JvmOverloads constructor(
 
     private var contentFrame: AspectRatioFrameLayout? = null
     private var shutterView: View? = null
-    private var bufferingView: ImageView? = null
+    private var bufferingView: View? = null
     private var errorMessageView: TextView? = null
     private var videoSurfaceView: View? = null
 
@@ -600,9 +599,7 @@ class MyPlayerView @JvmOverloads constructor(
 
         contentFrame = findViewById(R.id.exo_content_frame)
         shutterView = findViewById(R.id.exo_shutter)
-        bufferingView = findViewById<ImageView>(R.id.exo_buffering).also {
-            ImageLoader.loadDrawableRes(it, R.drawable.load_data)
-        }
+        bufferingView = findViewById(R.id.exo_buffering)
         errorMessageView = findViewById(R.id.exo_error_message)
         dmkMaskHost = findViewById(R.id.dmk_mask_host)
         pauseIndicatorView = findViewById(R.id.image_pause_indicator)
@@ -1512,19 +1509,19 @@ class MyPlayerView @JvmOverloads constructor(
         }
     }
 
-    /** 样式对齐控制栏顶栏时钟（text_clock：px50 粗体白字+胶囊底板），位置同右上角，格式走系统默认。 */
+    /** 样式对齐控制栏顶栏时钟（text_clock：clockPillTextSize 粗体白字+胶囊底板），位置同右上角，格式走系统默认。 */
     private fun createAlwaysOnClock(): TextClock {
         val clock = TextClock(context).apply {
             setTextSize(
                 android.util.TypedValue.COMPLEX_UNIT_PX,
-                resources.getDimension(R.dimen.px50)
+                resources.getDimension(R.dimen.clockPillTextSize)
             )
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             // 胶囊底板（clock_pill_on_video）+ 内边距，与布局里各时钟同款；底板已给对比度不再加文字阴影
             setBackgroundResource(R.drawable.clock_pill_on_video)
-            val padH = resources.getDimensionPixelSize(R.dimen.px28)
-            val padV = resources.getDimensionPixelSize(R.dimen.px8)
+            val padH = resources.getDimensionPixelSize(R.dimen.clockPillPaddingH)
+            val padV = resources.getDimensionPixelSize(R.dimen.clockPillPaddingV)
             setPadding(padH, padV, padH, padV)
             visibility = GONE
         }
@@ -2467,7 +2464,14 @@ class MyPlayerView @JvmOverloads constructor(
         val host = parent as? ViewGroup ?: return
         val fullW = width
         val fullH = height
-        val smallW = (fullW * COMMENT_SPLITSCREEN_WIDTH_RATIO).toInt().coerceAtLeast(1)
+        // 左窗宽 = 屏宽 - 评论面板宽（与 CommentPanelDialog.showPanel 同款 min(px640, 92% 屏宽)公式），
+        // 再让出一条 px5 中缝，画面与面板不完全贴死（issue#179：面板打开必分屏，视频区跟随重排）
+        val panelW = minOf(
+            context.resources.getDimensionPixelSize(R.dimen.px640),
+            (fullW * 0.92f).toInt()
+        )
+        val gapW = context.resources.getDimensionPixelSize(R.dimen.px5)
+        val smallW = (fullW - panelW - gapW).coerceAtLeast(1)
         val smallH = (smallW * 9f / 16f).toInt().coerceAtLeast(1)
         val offsetY = (fullH - smallH) / 2
         commentSplitscreenActive = true
@@ -3841,15 +3845,8 @@ class MyPlayerView @JvmOverloads constructor(
     }
 
     private fun updateVideoFrameRateStrategy(danmakuEnabled: Boolean) {
-        // 弹幕是独立 UI 覆盖层。29.97fps 视频若让 Surface 切到约 30Hz，两套引擎都会
-        // 出现运动拖影；关闭弹幕后恢复 Media3 默认策略，保留 24/25/50fps 视频匹配。
-        player?.setVideoChangeFrameRateStrategy(
-            if (danmakuEnabled) {
-                C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
-            } else {
-                C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
-            }
-        )
+        // 低端电视上 50fps 片源被锁在 60Hz 会周期性抖动，弹幕层也更难满帧，经用户同意放开限制。
+        player?.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
     }
 
     // Keep the mapping from setting panel state to danmaku config in one place.

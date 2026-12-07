@@ -2,6 +2,8 @@ package com.myblbl.core.ui.user
 
 import com.myblbl.core.ui.video.resolveThemedTextColor
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.widget.TextView
 import androidx.collection.LruCache
 import androidx.core.content.ContextCompat

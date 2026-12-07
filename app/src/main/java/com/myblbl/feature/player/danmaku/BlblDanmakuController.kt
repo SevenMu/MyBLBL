@@ -441,6 +441,12 @@ class BlblDanmakuController(
         rawItems = emptyList()
         appliedFilterContext = DanmakuFilterContext.EMPTY
         stop()
+        // 换视频（宿主仅在 PlaybackRequest.replaceInPlace=false 时走本方法，对应 bvid/cid
+        // 变化；同视频清晰度/线路切换 replaceInPlace=true 不会到达这里）。上面的 stop() 已
+        // setDanmakus(emptyList) 移除在屏弹幕，此处再清位图缓存存量（共享表+池）：旧视频
+        // 的缓存不再占预算直到被新弹幕慢慢挤出。同视频分段加载走 appendData，不经过本
+        // 方法，不会触发清空。
+        viewProvider()?.clearBitmapCache("video_change")
         renderingStopped = false
         dataStopped = false
         resumeDataRequested = false

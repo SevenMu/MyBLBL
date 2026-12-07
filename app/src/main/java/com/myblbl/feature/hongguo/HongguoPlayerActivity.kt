@@ -27,7 +27,6 @@ import com.myblbl.core.common.settings.AppSettingsDataStore
 import com.myblbl.core.common.settings.ExitDoubleConfirm
 import com.myblbl.core.ui.base.AppToast
 import com.myblbl.core.ui.base.UiScale
-import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.databinding.ActivityHongguoPlayerBinding
 import com.myblbl.feature.player.PlayerInstancePool
 import com.myblbl.feature.player.settings.PlayerSettingsStore
@@ -103,6 +102,10 @@ class HongguoPlayerActivity : AppCompatActivity() {
     /** 本次 OK 键序列是否被路由接管（false = 焦点按钮自身 click，放行框架分发）。 */
     private var okKeyTaken = false
 
+    /** 主线程单一 Handler：postDelayed/removeCallbacks 必须与发送时同实例才能移除
+     * （MessageQueue.removeMessages 按 target==handler 匹配），每次临时 new 会导致
+     * remove 永远无效，退出后延时消息仍钉住 Activity 造成泄漏。 */
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var controlsVisible = false
     private var hideRunnable: Runnable = Runnable { onControlsHideTick() }
     /** 切集提示停留时长：换集不弹控制栏，左下角亮「剧名 · 第N集」。 */
@@ -115,7 +118,7 @@ class HongguoPlayerActivity : AppCompatActivity() {
         if (player?.isPlaying != true) return
         // 右侧面板打开期间控制栏不隐藏，关面板时 bumpControls 重排计时
         if (rightPanel?.isShowing == true) {
-            android.os.Handler(mainLooper).postDelayed(hideRunnable, 500L)
+            mainHandler.postDelayed(hideRunnable, 500L)
             return
         }
         hideControls()
@@ -187,9 +190,6 @@ class HongguoPlayerActivity : AppCompatActivity() {
             speed = it.defaultPlaybackSpeed
         }
         binding.textTitle.text = getString(R.string.hongguo_player_title_episode, title, episodeIndex)
-        // 缓冲圈：B 站同款 load_data.gif 帧动画（GifDrawable 自驱动；裸 ProgressBar 的
-        // indeterminate 走 ObjectAnimator，电视 ROM 动画缩放=0 时圈静止不转）
-        ImageLoader.loadDrawableRes(binding.progressBuffering, R.drawable.load_data)
         binding.playerView.useController = false
         binding.playerView.resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
         setupSeekPreview()
@@ -1208,8 +1208,8 @@ class HongguoPlayerActivity : AppCompatActivity() {
 
     private fun bumpControls() {
         setControlsVisible(true)
-        android.os.Handler(mainLooper).removeCallbacks(hideRunnable)
-        android.os.Handler(mainLooper).postDelayed(hideRunnable, 4000)
+        mainHandler.removeCallbacks(hideRunnable)
+        mainHandler.postDelayed(hideRunnable, 4000)
     }
 
     /** 呼出控制栏并路由焦点：焦点已在进度条上不抢（B 站 LayoutManager.show 同款）。 */
@@ -1223,7 +1223,7 @@ class HongguoPlayerActivity : AppCompatActivity() {
     }
 
     private fun hideControls() {
-        android.os.Handler(mainLooper).removeCallbacks(hideRunnable)
+        mainHandler.removeCallbacks(hideRunnable)
         setControlsVisible(false)
     }
 
@@ -1464,7 +1464,7 @@ class HongguoPlayerActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         PlaybackService.stop(this)
-        backgroundTimeout?.let { android.os.Handler(mainLooper).removeCallbacks(it) }
+        backgroundTimeout?.let { mainHandler.removeCallbacks(it) }
         backgroundTimeout = null
         if (resumePlayOnStart) {
             resumePlayOnStart = false
@@ -1489,19 +1489,22 @@ class HongguoPlayerActivity : AppCompatActivity() {
                 finish()
             }
         }.also { backgroundTimeout = it }
-        android.os.Handler(mainLooper).postDelayed(timeout, 10 * 60 * 1000L)
+        mainHandler.postDelayed(timeout, 10 * 60 * 1000L)
     }
 
     override fun onDestroy() {
+        // 后台超时/播放错误 finish 时面板可能仍开着，不关会滞留持 Activity context 的 Dialog 窗口；
+        // 重复 dismiss 安全（Dialog 未显示时为 no-op，dismiss 回调只清引用与回焦）。
+        rightPanel?.dismiss()
         super.onDestroy()
-        backgroundTimeout?.let { android.os.Handler(mainLooper).removeCallbacks(it) }
+        backgroundTimeout?.let { mainHandler.removeCallbacks(it) }
         backgroundTimeout = null
         progressJob?.cancel()
         cancelPendingHoldStart()
         cancelHoldTick()
         cancelTapCommit()
         cancelExitSeekUi()
-        android.os.Handler(mainLooper).removeCallbacks(hideRunnable)
+        mainHandler.removeCallbacks(hideRunnable)
         thumbProvider?.release()
         PlaybackService.stop(this)
         PlaybackSessionCoordinator.detach(player)

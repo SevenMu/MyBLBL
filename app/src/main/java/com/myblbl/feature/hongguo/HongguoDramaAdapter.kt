@@ -8,12 +8,14 @@ import com.myblbl.R
 import com.myblbl.core.common.log.VideoCardPerfLogger
 import com.myblbl.core.ui.base.BaseVideoAdapter
 import com.myblbl.core.ui.base.BaseVideoViewHolder
+import com.myblbl.core.ui.base.adaptiveSpanCount
 import com.myblbl.core.ui.focus.VideoCardFocusHelper
 import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.core.ui.video.VideoCardCoverRatio
 import com.myblbl.core.ui.video.VideoCardViews
 import com.myblbl.core.ui.video.VideoLightCardFactory
 import com.myblbl.feature.hongguo.net.HongguoClient
+import com.myblbl.feature.hongguo.net.HongguoCoverUrl
 import com.myblbl.ui.adapter.VideoAdapter
 
 /** 红果卡片统一 UI 模型：feed/搜索/历史/收藏/榜单各自映射成它，渲染全走 [HongguoDramaAdapter]。 */
@@ -281,13 +283,38 @@ class HongguoDramaAdapter(
             }
             views.imageView.clearColorFilter()
             // 竖版剧海报用 series 通道：自带 px15 圆角 outline 裁剪（load 无圆角参数）
+            // 红果图床非 hdslb 域，loadSeriesCover 不加质量后缀——显示尺寸档在 URL 侧收口
+            // cardCoverWidthPx 返回值即档位宽（240/480/640），640 档需显式传解码上限：
+            // 原图 640×914 最长边超 720 兜底会被降采样到 320×457，大卡上放大发糊
+            val coverWidth = cardCoverWidthPx(views.imageView)
             ImageLoader.loadSeriesCover(
                 imageView = views.imageView,
-                url = item.cover,
+                url = HongguoCoverUrl.rewrite(item.cover, coverWidth),
                 placeholder = R.drawable.default_video,
                 error = R.drawable.default_video,
-                priority = ImageLoader.Priority.VISIBLE_HIGH
+                priority = ImageLoader.Priority.VISIBLE_HIGH,
+                decodeMaxSide = HongguoCoverUrl.decodeMaxSide(coverWidth)
             )
+        }
+    }
+
+    /**
+     * 按卡片实际显示宽选封面申请档（byteimg shrink 只缩不放，小卡大图纯占内存：
+     * heap dump 实证首页 FlatVideoLightCardLayout 常驻 11 张 640×914 ≈2.2MB/张，
+     * 而常规 6 列卡仅约 110×137px）。档位固定利于 LRU 缓存复用：
+     * ≤220px→240（720 屏 6 列 / 1080p 12 列）、≤440px→480（特大卡片档）、其余 640。
+     * 卡宽估算：横滑 lane 由 [itemWidthPx] 给定；网格页全部宿主同口径
+     * adaptiveSpanCount(6,12)，按屏幕宽/列数推（bind 时 view 尚未 layout）。
+     */
+    private fun cardCoverWidthPx(view: View): Int {
+        val shown = itemWidthPx
+            ?: view.width.takeIf { it > 0 }
+            ?: view.resources.displayMetrics.widthPixels /
+                view.resources.adaptiveSpanCount(base = 6, wide = 12)
+        return when {
+            shown <= 220 -> 240
+            shown <= 440 -> 480
+            else -> HongguoCoverUrl.DEFAULT_WIDTH
         }
     }
 }

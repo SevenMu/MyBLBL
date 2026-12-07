@@ -1,6 +1,7 @@
 package com.myblbl.core.ui.image
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -56,6 +57,9 @@ object ImageLoader {
 
     @Volatile
     private var cachedImageQualityLevel: Int? = null
+
+    @Volatile
+    private var cachedDeviceDefaultQualityLevel: Int? = null
     private var imageQualityFlowStarted = false
     private val imageQualityScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -137,13 +141,19 @@ object ImageLoader {
         url: String?,
         placeholder: Int = 0,
         error: Int = 0,
-        priority: Priority = Priority.NORMAL
+        priority: Priority = Priority.NORMAL,
+        // 解码最长边上限（px），0 = 沿用 autoDecodeMaxSide 的 720 兜底；非 B 站图源无 CDN 尺寸档位，按显示尺寸传此参数降采样
+        decodeMaxSide: Int = 0,
+        // 照片类不透明封面可设 true 把内存减半，带透明的图不要用
+        rgb565: Boolean = false
     ) {
         val optimizedUrl = buildOptimizedCommonImageUrl(url)
         val normalizedUrl = normalizeUrl(url)
         loadInto(imageView, optimizedUrl, placeholder, error,
             fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
-            priority = priority
+            priority = priority,
+            decodeMaxSide = decodeMaxSide,
+            rgb565 = rgb565
         )
     }
 
@@ -152,13 +162,16 @@ object ImageLoader {
         url: String?,
         placeholder: Drawable?,
         error: Drawable?,
-        trimTransparent: Boolean = false
+        trimTransparent: Boolean = false,
+        // 解码最长边上限（px），0 = 沿用 autoDecodeMaxSide 的 720 兜底；非 B 站图源无 CDN 尺寸档位，按显示尺寸传此参数降采样
+        decodeMaxSide: Int = 0
     ) {
         val optimizedUrl = buildOptimizedCommonImageUrl(url)
         val normalizedUrl = normalizeUrl(url)
         loadIntoDrawable(imageView, optimizedUrl, placeholder, error,
             fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
-            trimTransparent = trimTransparent
+            trimTransparent = trimTransparent,
+            decodeMaxSide = decodeMaxSide
         )
     }
 
@@ -182,18 +195,20 @@ object ImageLoader {
         )
     }
 
-    /** 原始尺寸加载（评论图片查看器等全屏场景），不做图床尺寸后缀优化。 */
+    /** 原始尺寸加载（评论图片查看器等全屏场景），不做图床尺寸后缀优化；decodeMaxSide > 0 时仅解码侧降采样。 */
     fun loadOriginal(
         imageView: ImageView,
         url: String?,
-        priority: Priority = Priority.VISIBLE_HIGH
+        priority: Priority = Priority.VISIBLE_HIGH,
+        decodeMaxSide: Int = 0
     ) {
         loadInto(
             imageView = imageView,
             url = normalizeUrl(url),
             placeholderRes = 0,
             errorRes = 0,
-            priority = priority
+            priority = priority,
+            decodeMaxSide = decodeMaxSide
         )
     }
 
@@ -301,6 +316,11 @@ object ImageLoader {
         context: Context,
         url: String,
         applyBilibiliHeaders: Boolean = true,
+        // 只用于不透明图（雪碧图 jpg）：RGB_565 省一半内存；挂件等带透明 PNG 保持默认 ARGB_8888
+        rgb565: Boolean = false,
+        // 解码最长边上限（px），0 = 不采样。雪碧图按原始像素坐标裁帧必须 0（采样会让坐标错位）；
+        // 头像挂件等只整图显示的场景可按显示尺寸传值降采样
+        decodeMaxSide: Int = 0,
         onSuccess: (Bitmap) -> Unit,
         onFailed: () -> Unit = {}
     ): SimpleDisposable {
@@ -309,7 +329,7 @@ object ImageLoader {
                 val fetched = withContext(imageIoDispatcher) { fetchBytes(url) }
                 val bytes = fetched.bytes
                 val bmp = withContext(Dispatchers.Default) {
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    decodeBitmap(bytes, url, rgb565 = rgb565, targetMaxSide = decodeMaxSide)
                 }
                 if (bmp != null) {
                     cache.put(url, bmp)
@@ -375,6 +395,28 @@ object ImageLoader {
         )
     }
 
+    /** 电台台标等非 B 站源的小方图:显示尺寸约 176px,原图 600×600 / 400×400 全尺寸解码会把内存缓存占满,
+     *  这里解码最长边兜底 320(600→300、400→200)。台标多为带透明的 PNG,所以不用 RGB_565。 */
+    fun loadStationLogo(
+        imageView: ImageView,
+        url: String?,
+        placeholder: Int = 0,
+        error: Int = 0,
+        priority: Priority = Priority.NORMAL
+    ) {
+        val optimizedUrl = buildOptimizedCommonImageUrl(url)
+        val normalizedUrl = normalizeUrl(url)
+        loadInto(
+            imageView = imageView,
+            url = optimizedUrl,
+            placeholderRes = placeholder,
+            errorRes = error,
+            fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
+            priority = priority,
+            decodeMaxSide = 320
+        )
+    }
+
     fun loadVideoCover(
         imageView: ImageView,
         url: String?,
@@ -390,6 +432,7 @@ object ImageLoader {
             fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
             priority = priority,
             deferUntilPreDraw = deferUntilPreDraw,
+            rgb565 = true,
             onSuccess = { bmp ->
                 if (onPortraitDetected != null) {
                     onPortraitDetected(bmp.height > bmp.width)
@@ -403,7 +446,9 @@ object ImageLoader {
         url: String?,
         placeholder: Int = R.drawable.default_video,
         error: Int = R.drawable.default_video,
-        priority: Priority = Priority.LOW
+        priority: Priority = Priority.LOW,
+        // 解码最长边上限（px），0 = 沿用兜底
+        decodeMaxSide: Int = 0
     ) {
         val optimizedUrl = buildOptimizedSeriesCoverUrl(url)
         val normalizedUrl = normalizeUrl(url)
@@ -411,7 +456,9 @@ object ImageLoader {
         loadInto(imageView, optimizedUrl, placeholder, error,
             fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
             cornerRadius = radiusPx,
-            priority = priority
+            priority = priority,
+            rgb565 = true,
+            decodeMaxSide = decodeMaxSide
         )
     }
 
@@ -436,6 +483,7 @@ object ImageLoader {
             source = source,
             slot = slot,
             targetCount = targetCount,
+            rgb565 = true,
             onSuccess = { bmp ->
                 if (onPortraitDetected != null) {
                     onPortraitDetected(bmp.height > bmp.width)
@@ -497,7 +545,7 @@ object ImageLoader {
             .map { buildVideoCoverUrl(it) }
             .filter { it.isNotBlank() }
             .toList()
-        finalUrls.forEach { prefetch(it) }
+        finalUrls.forEach { prefetch(it, rgb565 = true) }
     }
 
     fun prefetchSeriesCovers(context: Context, urls: List<String?>) {
@@ -508,7 +556,7 @@ object ImageLoader {
             .map { buildSeriesCoverUrl(it) }
             .filter { it.isNotBlank() }
             .toList()
-        finalUrls.forEach { prefetch(it) }
+        finalUrls.forEach { prefetch(it, rgb565 = true) }
     }
 
     fun invalidateImageQualityCache() {
@@ -595,7 +643,13 @@ object ImageLoader {
         onSuccess: ((Bitmap) -> Unit)? = null,
         onError: (() -> Unit)? = null,
         deferUntilPreDraw: Boolean = false,
-        keepCurrentDrawable: Boolean = false
+        keepCurrentDrawable: Boolean = false,
+        // RGB_565 只用于不透明封面（视频封面 / 系列竖封），省一半位图内存；
+        // 头像、表情、弹幕、评论图等可能带透明的入口保持默认 ARGB_8888。
+        rgb565: Boolean = false,
+        // 解码最长边兜底：>0 时按 2 的幂降采样（如台标显示约 176px，原图 600×600 不必全尺寸解码）；
+        // 0 表示沿用 autoDecodeMaxSide 的结果。
+        decodeMaxSide: Int = 0
     ) {
         val ctx = imageView.context
         if (ctx is Activity && ctx.isDestroyed) return
@@ -668,7 +722,9 @@ object ImageLoader {
                     onSuccess = onSuccess,
                     onError = onError,
                     deferUntilPreDraw = deferUntilPreDraw,
-                    keepCurrentDrawable = keepCurrentDrawable
+                    keepCurrentDrawable = keepCurrentDrawable,
+                    rgb565 = rgb565,
+                    decodeMaxSide = decodeMaxSide
                 )
             }
             return
@@ -688,7 +744,9 @@ object ImageLoader {
                     onSuccess = onSuccess,
                     onError = onError,
                     deferUntilPreDraw = false,
-                    keepCurrentDrawable = keepCurrentDrawable
+                    keepCurrentDrawable = keepCurrentDrawable,
+                    rgb565 = rgb565,
+                    decodeMaxSide = decodeMaxSide
                 )
             }
             return
@@ -697,7 +755,7 @@ object ImageLoader {
         val startMs = SystemClock.elapsedRealtime()
         val job = scope.launch {
             try {
-                val request = loadImageData(url, priority)
+                val request = loadImageData(url, priority, rgb565, decodeMaxSide)
                 val awaitStartMs = SystemClock.elapsedRealtime()
                 val data = request.deferred.await()
                 val awaitMs = SystemClock.elapsedRealtime() - awaitStartMs
@@ -726,7 +784,7 @@ object ImageLoader {
                         onSuccess?.invoke(bmp)
                     } else {
                         AppLog.w(TAG) { "cover decode null: elapsed=${SystemClock.elapsedRealtime() - startMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms priority=${data.priority} diskCache=${data.diskCacheHit} url=${url.takeLast(50)}" }
-                        handleLoadError(imageView, url, errorRes, fallbackUrl, circleCrop, cornerRadius, priority, onSuccess, onError)
+                        handleLoadError(imageView, url, errorRes, fallbackUrl, circleCrop, cornerRadius, priority, onSuccess, onError, rgb565, decodeMaxSide)
                     }
                 }
             } catch (t: Throwable) {
@@ -735,7 +793,7 @@ object ImageLoader {
                 }
                 val elapsed = SystemClock.elapsedRealtime() - startMs
                 AppLog.w(TAG, "cover error: elapsed=${elapsed}ms url=${url.takeLast(50)}", t)
-                handleLoadError(imageView, url, errorRes, fallbackUrl, circleCrop, cornerRadius, priority, onSuccess, onError)
+                handleLoadError(imageView, url, errorRes, fallbackUrl, circleCrop, cornerRadius, priority, onSuccess, onError, rgb565, decodeMaxSide)
             }
         }
         inFlight[imageView] = job
@@ -751,7 +809,9 @@ object ImageLoader {
         slot: Int,
         targetCount: Int,
         onSuccess: ((Bitmap) -> Unit)? = null,
-        retriedFallback: Boolean = false
+        retriedFallback: Boolean = false,
+        // RGB_565 只用于不透明封面（loadFastVideoCover）；loadFastAvatar 走默认 ARGB_8888。
+        rgb565: Boolean = false
     ) {
         val ctx = imageView.context
         if (ctx is Activity && ctx.isDestroyed) return
@@ -803,7 +863,8 @@ object ImageLoader {
                     slot = slot,
                     targetCount = targetCount,
                     onSuccess = onSuccess,
-                    retriedFallback = retriedFallback
+                    retriedFallback = retriedFallback,
+                    rgb565 = rgb565
                 )
             }
             return
@@ -817,7 +878,7 @@ object ImageLoader {
                 val fetchMs = SystemClock.elapsedRealtime() - fetchStartMs
                 val decodeStartMs = SystemClock.elapsedRealtime()
                 val bmp = withContext(Dispatchers.Default) {
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    decodeBitmap(bytes, url, rgb565, autoDecodeMaxSide(url))
                 }
                 val decodeMs = SystemClock.elapsedRealtime() - decodeStartMs
                 if (bmp != null) {
@@ -848,7 +909,8 @@ object ImageLoader {
                         slot = slot,
                         targetCount = targetCount,
                         onSuccess = onSuccess,
-                        retriedFallback = true
+                        retriedFallback = true,
+                        rgb565 = rgb565
                     )
                 } else {
                     if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
@@ -871,7 +933,8 @@ object ImageLoader {
                         slot = slot,
                         targetCount = targetCount,
                         onSuccess = onSuccess,
-                        retriedFallback = true
+                        retriedFallback = true,
+                        rgb565 = rgb565
                     )
                 } else {
                     if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
@@ -891,7 +954,9 @@ object ImageLoader {
         errorDrawable: Drawable?,
         fallbackUrl: String? = null,
         priority: Priority = Priority.NORMAL,
-        trimTransparent: Boolean = false
+        trimTransparent: Boolean = false,
+        // 解码最长边上限（px），0 = 沿用 autoDecodeMaxSide 的 720 兜底
+        decodeMaxSide: Int = 0
     ) {
         val ctx = imageView.context
         if (ctx is Activity && ctx.isDestroyed) return
@@ -926,14 +991,14 @@ object ImageLoader {
 
         if (!imageView.isAttachedToWindow) {
             deferLoadUntilAttached(imageView, url) {
-                loadIntoDrawable(imageView, url, placeholderDrawable, errorDrawable, fallbackUrl, priority, trimTransparent)
+                loadIntoDrawable(imageView, url, placeholderDrawable, errorDrawable, fallbackUrl, priority, trimTransparent, decodeMaxSide)
             }
             return
         }
 
         val job = scope.launch {
             try {
-                val data = loadImageData(url, priority).deferred.await()
+                val data = loadImageData(url, priority, decodeMaxSide = decodeMaxSide).deferred.await()
                 val bytes = data.bytes
                 if (data.isGif) {
                     if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
@@ -952,7 +1017,7 @@ object ImageLoader {
                             imageView.setImageBitmap(bmp)
                         }
                     } else if (fallbackUrl != null) {
-                        loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent)
+                        loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent, decodeMaxSide = decodeMaxSide)
                     } else {
                         if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                             imageView.setImageDrawable(errorDrawable)
@@ -965,7 +1030,7 @@ object ImageLoader {
                 }
                 AppLog.w(TAG, "load failed url=${url.takeLast(50)}", t)
                 if (fallbackUrl != null) {
-                    loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent)
+                    loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent, decodeMaxSide = decodeMaxSide)
                 } else if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                     imageView.setImageDrawable(errorDrawable)
                 }
@@ -1017,7 +1082,9 @@ object ImageLoader {
         cornerRadius: Float,
         priority: Priority,
         onSuccess: ((Bitmap) -> Unit)?,
-        onError: (() -> Unit)?
+        onError: (() -> Unit)?,
+        rgb565: Boolean = false,
+        decodeMaxSide: Int = 0
     ) {
         if (fallbackUrl != null) {
             loadInto(imageView, fallbackUrl, errorRes, errorRes,
@@ -1025,7 +1092,9 @@ object ImageLoader {
                 cornerRadius = cornerRadius,
                 priority = priority,
                 onSuccess = onSuccess,
-                onError = onError
+                onError = onError,
+                rgb565 = rgb565,
+                decodeMaxSide = decodeMaxSide
             )
         } else {
             if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
@@ -1106,12 +1175,12 @@ object ImageLoader {
         imageView.setTag(R.id.tag_image_loader_predraw_listener, null)
     }
 
-    private fun prefetch(url: String, priority: Priority = Priority.LOW) {
+    private fun prefetch(url: String, priority: Priority = Priority.LOW, rgb565: Boolean = false) {
         if (url.isBlank()) return
         if (cache.get(url) != null) return
         imageDataScope.launch {
             try {
-                val request = loadImageData(url, priority)
+                val request = loadImageData(url, priority, rgb565)
                 val data = request.deferred.await()
                 val bmp = data.bitmap
                 if (bmp != null) {
@@ -1127,8 +1196,9 @@ object ImageLoader {
         }
     }
 
-    private fun loadImageData(url: String, priority: Priority): ImageDataRequest {
-        val requestKey = "${priority.name}:$url"
+    private fun loadImageData(url: String, priority: Priority, rgb565: Boolean = false, decodeMaxSide: Int = 0): ImageDataRequest {
+        // 去重 key 带上 rgb565 / decodeMaxSide：同 URL 不同解码配置不共享 in-flight 请求。
+        val requestKey = "${priority.name}:$url:rgb565=$rgb565:maxSide=$decodeMaxSide"
         synchronized(imageDataInFlight) {
             imageDataInFlight[requestKey]?.takeIf { it.deferred.isActive }?.let {
                 return ImageDataRequest(it.deferred, priority = it.priority, reused = true)
@@ -1145,7 +1215,7 @@ object ImageLoader {
                 val bitmap = if (isGif) {
                     null
                 } else {
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    decodeBitmap(bytes, url, rgb565, if (decodeMaxSide > 0) decodeMaxSide else autoDecodeMaxSide(url))
                 }
                 ImageData(
                     bytes = bytes,
@@ -1175,6 +1245,51 @@ object ImageLoader {
         Priority.HIGH -> highPriorityImageDispatcher
         Priority.NORMAL -> normalPriorityImageDispatcher
         Priority.LOW -> lowPriorityImageDispatcher
+    }
+
+    // 采样兜底：非 B 站图源 / 未带 CDN 尺寸后缀的 URL，解码最长边超过此值时按 2 的幂降采样。
+    private const val DECODE_MAX_SIDE_FALLBACK = 720
+
+    /**
+     * 解码采样目标上限：hdslb 等带 CDN 尺寸后缀（如 @480w_270h_1c）的图 CDN 已按需缩放，
+     * 不采样（返回 0）；其余 URL（非 B 站图源、回退的原始 URL）最长边兜底 720px。
+     */
+    private fun autoDecodeMaxSide(url: String): Int {
+        if (isBilibiliImageUrl(url) && hasCdnSizeSuffix(url)) return 0
+        return DECODE_MAX_SIDE_FALLBACK
+    }
+
+    /** URL 扩展名之后带 `@` 处理后缀（CDN 尺寸档位）即视为已按需缩放。 */
+    private fun hasCdnSizeSuffix(url: String): Boolean {
+        val base = url.substringBefore('?')
+        val extensionIndex = base.lastIndexOf('.')
+        if (extensionIndex == -1) return false
+        return base.indexOf('@', startIndex = extensionIndex + 1) != -1
+    }
+
+    /**
+     * 统一解码入口：
+     * - [rgb565]：只用于不透明封面（视频封面 / 系列竖封），省一半位图内存；
+     *   头像、表情、弹幕图等可能带透明的路径传 false 保持 ARGB_8888。
+     * - [targetMaxSide]：>0 时先 inJustDecodeBounds 取原始尺寸，最长边超限则按 2 的幂设
+     *   inSampleSize（向下取整，解码结果允许略小于目标，不追加额外缩放）；0 表示不采样。
+     */
+    private fun decodeBitmap(bytes: ByteArray, url: String, rgb565: Boolean, targetMaxSide: Int): Bitmap? {
+        val opts = BitmapFactory.Options()
+        if (rgb565) {
+            opts.inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        if (targetMaxSide > 0) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val longestSide = maxOf(bounds.outWidth, bounds.outHeight)
+            if (longestSide > targetMaxSide) {
+                var sampleSize = 1
+                while (longestSide / sampleSize > targetMaxSide) sampleSize = sampleSize shl 1
+                opts.inSampleSize = sampleSize
+            }
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
     }
 
     // ---------- 网络 ----------
@@ -1334,7 +1449,11 @@ object ImageLoader {
 
     private fun buildImageOkHttpClient(): OkHttpClient {
         val mainClient = NetworkManager.getOkHttpClient()
-        val cacheDir = File(MyBLBLApplication.instance.cacheDir, "image_http_cache")
+        // :web 进程与主进程分用不同磁盘缓存目录，避免并发写同一个 OkHttp DiskLruCache 的 journal
+        val cacheDir = File(
+            MyBLBLApplication.instance.cacheDir,
+            if (MyBLBLApplication.isWebProcess()) "image_http_cache_web" else "image_http_cache",
+        )
         return OkHttpClient.Builder()
             .dns(mainClient.dns)
             .protocols(mainClient.protocols)
@@ -1529,7 +1648,27 @@ object ImageLoader {
         if (level >= 0) {
             return level.coerceIn(0, 2).also { cachedImageQualityLevel = it }
         }
-        return 1.also { cachedImageQualityLevel = it }
+        // 两个设置 key 都不存在 = 用户从未手动设置过图片质量：默认档由设备内存决定
+        return deviceDefaultImageQualityLevel().also { cachedImageQualityLevel = it }
+    }
+
+    /**
+     * 低内存设备的默认图片质量档：总内存 ≤ 2GB 默认低尺寸(0)，否则中尺寸(1)。
+     * totalMem 运行期不变，首次计算后缓存（区别于 [cachedImageQualityLevel]——
+     * 那份缓存会在用户改设置时被 flow/invalidate 清掉，这份不会）。
+     */
+    internal fun deviceDefaultImageQualityLevel(): Int {
+        cachedDeviceDefaultQualityLevel?.let { return it }
+        val totalMem = runCatching {
+            val am = MyBLBLApplication.instance.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val info = ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(info)
+            info.totalMem
+        }.getOrDefault(-1L)
+        val level = defaultImageQualityLevelForTotalMem(totalMem)
+        cachedDeviceDefaultQualityLevel = level
+        AppLog.i(TAG, "device default image quality level=$level totalMem=${totalMem / (1024L * 1024L)}MB")
+        return level
     }
 
     @Synchronized
@@ -1588,7 +1727,10 @@ object ImageLoader {
 
     private fun maxCacheBytes(): Int {
         val maxMemory = Runtime.getRuntime().maxMemory().toInt()
-        return maxMemory / 16
+        // heap dump 实测：maxMemory/16（32MB）时占用 97.8% 而命中率仅约 22%，
+        // 且卡片控件实际显示尺寸远小于解码位图，缓存的边际收益低。降到 /24（约 21MB），
+        // 置换压力换更低的常驻内存。
+        return maxMemory / 24
     }
 }
 
@@ -1597,3 +1739,11 @@ class SimpleDisposable(private val job: Job) {
         job.cancel()
     }
 }
+
+/**
+ * 设备默认图片质量档（可单测的纯函数，放 object 外避免单元测试触发 ImageLoader 的
+ * Android 类初始化）：总内存 ≤ 2GB（2×1024³ 字节，恰好等于也算低端）默认低尺寸(0)，
+ * 否则中尺寸(1)。totalMem ≤ 0（读取失败/未知）保守回中尺寸，不因读不到内存误降大内存设备。
+ */
+internal fun defaultImageQualityLevelForTotalMem(totalMemBytes: Long): Int =
+    if (totalMemBytes > 0 && totalMemBytes <= 2L * 1024L * 1024L * 1024L) 0 else 1

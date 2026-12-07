@@ -38,7 +38,7 @@
     <string name="display_setting">Display</string>
     <string name="player_ui_setting">Player UI</string>
     <string name="about_setting">About</string>
-    <string name="tv_live_setting">Live TV</string>
+    <string name="tv_live_setting">TV &amp; Radio</string>
     <!-- 设置分组标题 -->
     <string name="setting_group_browse">Browsing &amp; Cast</string>
     <string name="setting_group_pages">Page Display</string>
@@ -61,6 +61,22 @@
     <string name="setting_group_tv_vod">CCTV VOD</string>
     <string name="hongguo">Hongguo short dramas</string>
     <string name="setting_group_hongguo">Hongguo Short Dramas</string>
+    <string name="setting_group_radio">Radio</string>
+    <string name="radio_entry">Radio entry</string>
+    <string name="radio_entry_desc">Show \"Radio\" in the sidebar</string>
+    <string name="radio_tab_national">National</string>
+    <string name="radio_tab_local">Local</string>
+    <string name="radio_tab_online">Online</string>
+    <string name="radio_tab_genre">Categories</string>
+    <string name="radio_tab_favorite">Favorites</string>
+    <string name="radio_play_failed">Playback failed, try another station</string>
+    <string name="radio_empty">No stations</string>
+    <string name="radio_empty_favorite">No favorites yet. Long-press OK to add</string>
+    <string name="radio_error">Failed to load, check your network</string>
+    <string name="radio_retry">Retry</string>
+    <string name="radio_favorite_added">Added to favorites</string>
+    <string name="radio_favorite_removed">Removed from favorites</string>
+    <string name="radio_favorite">Favorite</string>
     <string name="hongguo_entry">Hongguo entry</string>
     <string name="hongguo_recommend_gender">Recommended for</string>
     <string name="hongguo_search_source">Search source</string>
@@ -360,6 +376,7 @@
     <string name="cctv_vod_last_watched">Last watched</string>
     <string name="cctv_vod_empty">Nothing here yet</string>
     <string name="cctv_vod_load_failed">Failed to load. Try again</string>
+    <string name="cctv_web_render_gone_exit">Render error. Page closed. Please re-enter</string>
     <string name="cctv_vod_episodes_loading">Fetching episodes…</string>
     <string name="cctv_vod_stream_loading">Fetching stream…</string>
     <string name="cctv_vod_stream_failed">Stream unavailable</string>
@@ -539,6 +556,10 @@
     <string name="ipv4_only">IPv4 only</string>
     <string name="cdn_health_routing">Smart CDN routing</string>
     <string name="douyin_mode">Douyin mode (switch videos with remote up/down)</string>
+    <string name="comment_unlike_action">Unlike</string>
+    <string name="comment_liked_toast">Liked</string>
+    <string name="comment_unliked_toast">Like removed</string>
+    <string name="comment_link_dialog_title">Comments</string>
     <string name="comment_splitscreen_title">Comment panel splitscreen</string>
     <string name="video_info">Video info</string>
     <string name="video_order">Video order</string>

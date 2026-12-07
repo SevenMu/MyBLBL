@@ -126,7 +126,11 @@ class CctvVodDetailDialog(
             imageView = binding.imageCover,
             url = album.coverUrl,
             placeholder = R.drawable.default_video,
-            error = R.drawable.default_video
+            error = R.drawable.default_video,
+            // 央视图源无 CDN 尺寸档位：封面显示 225×300dip（3:4 竖版海报），最长边 600 = 300×2 兜底；
+            // 照片类不透明图加 RGB_565 减半内存
+            decodeMaxSide = 600,
+            rgb565 = true
         )
         binding.recyclerView.layoutManager = GridLayoutManager(context, EPISODE_SPAN)
         binding.recyclerView.adapter = episodeAdapter

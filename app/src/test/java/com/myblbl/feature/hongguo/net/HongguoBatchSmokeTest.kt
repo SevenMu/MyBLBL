@@ -1,5 +1,6 @@
 package com.myblbl.feature.hongguo.net
 
+import com.myblbl.NetProbeGuard
 import org.junit.Test
 
 /**
@@ -10,6 +11,7 @@ class HongguoBatchSmokeTest {
 
     @Test
     fun batchSmoke() {
+        NetProbeGuard.assumeEnabled()
         val id = try {
             HongguoDeviceRegister.registerFresh()
         } catch (e: Exception) {

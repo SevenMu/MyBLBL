@@ -64,7 +64,7 @@
     <string name="display_setting">显示</string>
     <string name="player_ui_setting">播放界面</string>
     <string name="about_setting">关于</string>
-    <string name="tv_live_setting">电视直播</string>
+    <string name="tv_live_setting">电视广播</string>
     <!-- 设置分组标题 -->
     <string name="setting_group_browse">浏览与投屏</string>
     <string name="setting_group_pages">页面显示</string>
@@ -87,6 +87,22 @@
     <string name="setting_group_tv_live">电视直播</string>
     <string name="setting_group_tv_vod">CCTV影视</string>
     <string name="setting_group_hongguo">红果短剧</string>
+    <string name="setting_group_radio">广播</string>
+    <string name="radio_entry">广播入口</string>
+    <string name="radio_entry_desc">在侧栏显示「广播」入口</string>
+    <string name="radio_tab_national">中央广播</string>
+    <string name="radio_tab_local">地方台</string>
+    <string name="radio_tab_online">网络台</string>
+    <string name="radio_tab_genre">分类</string>
+    <string name="radio_tab_favorite">我的收藏</string>
+    <string name="radio_play_failed">播放失败，请切换其它线路或电台</string>
+    <string name="radio_empty">暂无电台</string>
+    <string name="radio_empty_favorite">还没有收藏的电台，长按 OK 收藏</string>
+    <string name="radio_error">加载失败，请检查网络</string>
+    <string name="radio_retry">重试</string>
+    <string name="radio_favorite_added">已收藏</string>
+    <string name="radio_favorite_removed">已取消收藏</string>
+    <string name="radio_favorite">收藏</string>
     <string name="hongguo_entry">红果短剧入口</string>
     <string name="hongguo_recommend_gender">推荐受众</string>
     <string name="hongguo_search_source">搜索源</string>
@@ -418,6 +434,7 @@
     <string name="cctv_vod_last_watched">上次观看</string>
     <string name="cctv_vod_empty">暂无内容</string>
     <string name="cctv_vod_load_failed">加载失败，请重试</string>
+    <string name="cctv_web_render_gone_exit">页面渲染异常，已退出，请重新进入</string>
     <string name="cctv_vod_episodes_loading">正在获取剧集…</string>
     <string name="cctv_vod_stream_loading">正在获取播放地址…</string>
     <string name="cctv_vod_stream_failed">播放地址获取失败</string>
@@ -685,6 +702,10 @@
     <string name="ipv4_only">仅使用IPv4</string>
     <string name="cdn_health_routing">CDN智能选线</string>
     <string name="douyin_mode">抖音模式（遥控上下切换视频）</string>
+    <string name="comment_unlike_action">取消点赞</string>
+    <string name="comment_liked_toast">已点赞</string>
+    <string name="comment_unliked_toast">已取消点赞</string>
+    <string name="comment_link_dialog_title">评论</string>
     <string name="comment_splitscreen_title">评论面板分屏显示</string>
     <string name="video_info">视频信息</string>
     <string name="video_order">视频排序</string>

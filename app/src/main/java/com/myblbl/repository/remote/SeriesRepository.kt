@@ -2,22 +2,16 @@ package com.myblbl.repository.remote
 
 import com.myblbl.R
 import com.myblbl.MyBLBLApplication
-import com.myblbl.core.common.log.AppLog
 import com.myblbl.model.episode.EpisodeListMerge
 import com.myblbl.model.series.CheckUserSeriesResult
 import com.myblbl.model.series.EpisodesDetailModel
 import com.myblbl.model.series.FollowSeriesResult
 import com.myblbl.model.series.MyFollowingResponseWrapper
 import com.myblbl.model.series.RelatedRecommendResult
-import com.myblbl.model.series.SectionModel
 import com.myblbl.model.series.timeline.TimeLineADayModel
-import com.myblbl.model.video.VideoModel
 import com.myblbl.network.api.ApiService
 import com.myblbl.network.security.NetworkSecurityGateway
 import com.myblbl.network.session.NetworkSessionGateway
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 
 class SeriesRepository(
     private val apiService: ApiService,
@@ -52,14 +46,6 @@ class SeriesRepository(
                 } else {
                     null
                 }
-                // season/section 条目缺 bvid/ep_id（cid 可能为 0），逐分区走 ep/page
-                // 分页详情回填播放身份（并行拉取，单分区失败保持原数据不阻塞详情加载）
-                val rawSections = sectionResult?.section.orEmpty()
-                val enrichedSections = if (resolvedSeasonId > 0 && rawSections.isNotEmpty()) {
-                    enrichSectionsFromEpPage(resolvedSeasonId, rawSections)
-                } else {
-                    rawSections
-                }
                 val mergedDetail = detail.copy(
                     // 分区接口的正片不含「下一集预告」。连载中官方会把这一集预告
                     // 接在最新正片后面（看剧进度也经常停在这集），episodes 只留它；
@@ -70,7 +56,7 @@ class SeriesRepository(
                         seasonEpisodes = detail.episodes.orEmpty(),
                         isFinished = detail.publish?.isFinish == 1
                     ),
-                    section = enrichedSections,
+                    section = mergeSectionEpIds(detail.section.orEmpty(), sectionResult?.section.orEmpty()),
                     mainSectionTitle = sectionResult?.mainSection?.title.orEmpty()
                 )
                 mergedDetail
@@ -81,72 +67,9 @@ class SeriesRepository(
     }
 
     /**
-     * 并行回填各分区的播放身份：每分区先取第 0 页（响应含全部分页元信息 pages_meta），
-     * 按元信息逐页翻取后按 aid 匹配，把 season/section 缺失的 bvid/cid/epid/duration
-     * 补到对应条目上（标题/封面等展示字段保持 section 原值，最小侵入）。
-     */
-    private suspend fun enrichSectionsFromEpPage(
-        seasonId: Long,
-        sections: List<SectionModel>
-    ): List<SectionModel> = coroutineScope {
-        sections.map { section ->
-            async {
-                runCatching { enrichSectionFromEpPage(seasonId, section) }
-                    .onFailure { e ->
-                        AppLog.w(
-                            "SeriesDetail",
-                            "enrichSectionFromEpPage failed: sectionId=${section.id} reason=${e.message}"
-                        )
-                    }
-                    .getOrDefault(section)
-            }
-        }.awaitAll()
-    }
-
-    private suspend fun enrichSectionFromEpPage(seasonId: Long, section: SectionModel): SectionModel {
-        if (section.id <= 0 || section.episodes.isEmpty()) {
-            return section
-        }
-        val firstPage = apiService.getEpPage(seasonId = seasonId, sectionId = section.id, pageIndex = 0)
-        if (!firstPage.isSuccess) {
-            return section
-        }
-        val pageSection = firstPage.result?.sections?.firstOrNull { it.sectionId == section.id }
-            ?: firstPage.result?.sections?.firstOrNull()
-            ?: return section
-        val collected = mutableListOf<VideoModel>()
-        collected.addAll(pageSection.pages.flatMap { it.episodes })
-        val totalPages = pageSection.pagesMeta.size
-        if (totalPages > 1) {
-            for (pageIndex in 1 until totalPages) {
-                runCatching {
-                    apiService.getEpPage(seasonId = seasonId, sectionId = section.id, pageIndex = pageIndex)
-                }.onSuccess { page ->
-                    page.result?.sections?.firstOrNull { it.sectionId == section.id }
-                        ?.let { matched -> collected.addAll(matched.pages.flatMap { it.episodes }) }
-                }
-            }
-        }
-        if (collected.isEmpty()) {
-            return section
-        }
-        val byAid = collected.filter { it.aid > 0L }.associateBy { it.aid }
-        val enrichedEpisodes = section.episodes.map { episode ->
-            val source = byAid[episode.aid] ?: return@map episode
-            episode.copy(
-                bvid = episode.bvid.ifBlank { source.bvid },
-                cid = if (episode.cid > 0L) episode.cid else source.cid,
-                epid = if (episode.epid > 0L) episode.epid else source.epid,
-                duration = if (episode.duration > 0L) episode.duration else source.duration
-            )
-        }
-        return section.copy(episodes = enrichedEpisodes)
-    }
-
-    /**
      * 独立 section 接口（pgc/web/season/section）的正片条目不下发 duration（ep_id
-     * 同理，见 [enrichSectionsFromEpPage]），一体接口 episodes 每集有 duration（毫秒）——
-     * 按集 id 交叉回填，供详情页「上次观看」拼「当前/总时长」（issue#145，上游吸收）。
+     * 同理，见 [mergeSectionEpIds]），一体接口 episodes 每集有 duration（毫秒）——
+     * 按集 id 交叉回填，供详情页「上次观看」拼「当前/总时长」（issue#145）。
      */
     private fun List<com.myblbl.model.episode.EpisodeModel>.enrichDurationFrom(
         seasonEpisodes: List<com.myblbl.model.episode.EpisodeModel>
@@ -158,6 +81,43 @@ class SeriesRepository(
         return map { episode ->
             if (episode.duration > 0L) episode
             else durationById[episode.id]?.let { episode.copy(duration = it) } ?: episode
+        }
+    }
+
+    /**
+     * 单独 section 接口（pgc/web/season/section）不下发 ep_id（issue#135 实证），
+     * 一体接口（pgc/view/web/season）自带的 section 带 ep_id——按 aid/cid 交叉
+     * 回填给 section 接口条目。没有 ep id 详情页就无法用 progress.last_ep_id
+     * 匹配花絮/预告：定位高亮、「上次看到」文案、继续观看全失效（issue#140）。
+     * duration 同理不下发，一并回填，供「上次观看」拼总时长（issue#145）。
+     * 一体接口没有的条目（如预约栏目）保持 epid=0，走既有 UGC/站外引用分支。
+     */
+    private fun mergeSectionEpIds(
+        seasonSections: List<com.myblbl.model.series.SectionModel>,
+        apiSections: List<com.myblbl.model.series.SectionModel>
+    ): List<com.myblbl.model.series.SectionModel> {
+        if (apiSections.isEmpty()) return apiSections
+        val metaByKey = buildMap {
+            seasonSections.forEach { sec ->
+                sec.episodes.forEach { video ->
+                    if (video.epid > 0L) {
+                        val meta = video.epid to video.duration
+                        if (video.aid > 0L) put("a${video.aid}", meta)
+                        if (video.cid > 0L) put("c${video.cid}", meta)
+                    }
+                }
+            }
+        }
+        if (metaByKey.isEmpty()) return apiSections
+        return apiSections.map { sec ->
+            sec.copy(episodes = sec.episodes.map { video ->
+                val meta = metaByKey["a${video.aid}"] ?: metaByKey["c${video.cid}"]
+                    ?: return@map video
+                video.copy(
+                    epid = if (video.epid > 0L) video.epid else meta.first,
+                    duration = if (video.duration > 0L) video.duration else meta.second
+                )
+            })
         }
     }
 

@@ -47,6 +47,20 @@
          祖先样式一旦定义会盖掉各主题自己的值，经典主题弹窗就拿不到图。 -->
     <attr name="dialogCardImage" format="reference" />
 
+    <!-- 焦点块样式（issue#179 方案B）：cell_background focused 态 = 中性 tint 底 + 左缘主题色条。
+         深底主题底用白10%（focusFillDark）、白/粉浅底用黑6%（focusFillLight）；
+         条色取各主题现成 tab 强调色（经典/白/粉 biliPink、蓝 focusEdgeBlue、黑 focusEdgeDark、
+         紫 focusEdgePurple、红 focusEdgeRed），文字保持各主题原色不叠高饱和底。 -->
+    <attr name="focusFillColor" format="color|reference" />
+    <!-- 按压态底色：焦点底加深一档（深底白10%→22%、浅底黑6%→14%），按压有压实感不爆色 -->
+    <attr name="focusFillPressedColor" format="color|reference" />
+    <attr name="focusEdgeColor" format="color|reference" />
+    <!-- 圆形页签焦点底（tab_round_background focused 态）：不能复用 colorControlHighlight——
+         经典/白主题该值为 issue#156 定的实色（highlightClassic/biliPink），与选中态
+         tabBarHighlight（同为实色粉）完全同色，焦点落点与选中页签无法分辨（issue#179）。
+         深底主题维持半透明紫不变，实色撞色主题改用各自的焦点雾底 -->
+    <attr name="tabFocusHighlight" format="color|reference" />
+
     <declare-styleable name="FlexboxLayout">
         <attr name="alignItems" />
         <attr name="flexWrap" />

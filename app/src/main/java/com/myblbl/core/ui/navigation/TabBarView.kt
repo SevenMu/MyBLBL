@@ -14,6 +14,7 @@ import com.myblbl.core.ui.image.AvatarBadgeView
 import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.core.ui.focus.SpatialFocusNavigator
 import com.myblbl.core.ui.focus.FocusAutoSwitch
+import com.myblbl.core.ui.view.PlayingEqualizerView
 
 class TabBarView @JvmOverloads constructor(
     context: Context,
@@ -27,16 +28,19 @@ class TabBarView @JvmOverloads constructor(
     private val buttonDynamic: AppCompatImageView
     private val buttonLive: AppCompatImageView
     private val buttonCctvLive: AppCompatImageView
+    private val buttonRadio: AppCompatImageView
     private val buttonCctvVod: AppCompatImageView
     private val buttonHongguo: AppCompatImageView
     private val buttonMe: AppCompatImageView
     private val buttonSetting: AppCompatImageView
     private val imageAvatar: AvatarBadgeView
+    private val ivRadioPlaying: PlayingEqualizerView
 
     private val tabButtons = mutableListOf<AppCompatImageView>()
     private val searchIndex: Int get() = tabButtons.indexOf(buttonSearch)
     private var currentSelectedIndex = -1
     private var onTabClickListener: OnTabClickListener? = null
+    private var radioPlaying = false
 
     // 「焦点自动切换」（issue#161）：记录上一个获得焦点的侧栏按钮，用于区分
     // 「侧栏内按键导航」（触发自动切换）与「程序化落焦」（首次启动/从内容区或
@@ -55,11 +59,15 @@ class TabBarView @JvmOverloads constructor(
         buttonDynamic = view.findViewById(R.id.button_dynamic)
         buttonLive = view.findViewById(R.id.button_live)
         buttonCctvLive = view.findViewById(R.id.button_cctv_live)
+        buttonRadio = view.findViewById(R.id.button_radio)
         buttonCctvVod = view.findViewById(R.id.button_cctv_vod)
         buttonHongguo = view.findViewById(R.id.button_hongguo)
         buttonMe = view.findViewById(R.id.button_me)
         buttonSetting = view.findViewById(R.id.button_setting)
         imageAvatar = view.findViewById(R.id.image_avatar)
+        ivRadioPlaying = view.findViewById(R.id.iv_radio_playing)
+        // 波形恒用紫 accent 资源色:粉/经典主题的 attr colorAccent 是 B 站粉,叠在粉色侧栏上看不清
+        ivRadioPlaying.setBarColor(context.getColor(R.color.colorAccent))
 
         val typedValueSelected = TypedValue()
         context.theme.resolveAttribute(R.attr.tabBarSelected, typedValueSelected, true)
@@ -76,6 +84,7 @@ class TabBarView @JvmOverloads constructor(
             buttonLive,
             buttonCctvLive,
             buttonCctvVod,
+            buttonRadio,
             buttonHongguo,
             buttonMe,
             buttonSearch
@@ -100,7 +109,7 @@ class TabBarView @JvmOverloads constructor(
         // 视觉顺序自上而下（搜索按钮在侧栏最顶部，不属于底部组）
         val bottomButtons = listOf(
             buttonHome, buttonCategory, buttonDynamic, buttonLive,
-            buttonCctvLive, buttonCctvVod, buttonHongguo, buttonMe
+            buttonCctvLive, buttonCctvVod, buttonRadio, buttonHongguo, buttonMe
         )
         bottomButtons.forEach { it.nextFocusDownId = View.NO_ID }
         val lastVisible = bottomButtons.lastOrNull { it.visibility == VISIBLE }
@@ -131,7 +140,8 @@ class TabBarView @JvmOverloads constructor(
                     if (previousFocused == null) return@setOnFocusChangeListener
                     if (!FocusAutoSwitch.enabled()) return@setOnFocusChangeListener
                     // 全屏直播入口路过不自动触发（issue#161：容易误开，保留按确认键）
-                    if (button === buttonCctvLive) return@setOnFocusChangeListener
+                    // 广播页进入即自动续播出声，同样只认确认键
+                    if (button === buttonCctvLive || button === buttonRadio) return@setOnFocusChangeListener
                     if (index == currentSelectedIndex) return@setOnFocusChangeListener
                     scheduleAutoSwitch(index)
                 } else {
@@ -215,8 +225,9 @@ class TabBarView @JvmOverloads constructor(
         if (index == 3 && buttonLive.visibility == GONE) return
         if (index == 4 && buttonCctvLive.visibility == GONE) return
         if (index == 5 && buttonCctvVod.visibility == GONE) return
-        if (index == 6 && buttonHongguo.visibility == GONE) return
-        if (index == 7 && buttonMe.visibility == GONE) return
+        if (index == 6 && buttonRadio.visibility == GONE) return
+        if (index == 7 && buttonHongguo.visibility == GONE) return
+        if (index == 8 && buttonMe.visibility == GONE) return
         if (currentSelectedIndex == index) {
             if (index == searchIndex) {
                 onTabClickListener?.onSearchClick(focusSearchInput = !fromAutoSwitch)
@@ -257,6 +268,28 @@ class TabBarView @JvmOverloads constructor(
 
     fun isCctvLiveButtonVisible(): Boolean {
         return buttonCctvLive.visibility == VISIBLE
+    }
+
+    /** 收音机后台播放时在「广播」按钮右下角叠手绘播放波形；按钮不可见则不显示。 */
+    fun setRadioPlaying(playing: Boolean) {
+        radioPlaying = playing
+        refreshRadioPlayingBadge()
+    }
+
+    private fun refreshRadioPlayingBadge() {
+        val show = radioPlaying && buttonRadio.visibility == VISIBLE
+        ivRadioPlaying.visibility = if (show) VISIBLE else GONE
+        ivRadioPlaying.setPlaying(show)
+    }
+
+    fun setRadioButtonVisible(visible: Boolean) {
+        buttonRadio.visibility = if (visible) VISIBLE else GONE
+        refreshRadioPlayingBadge()
+        updateSideFocusChain()
+    }
+
+    fun isRadioButtonVisible(): Boolean {
+        return buttonRadio.visibility == VISIBLE
     }
 
     fun setCctvVodButtonVisible(visible: Boolean) {
@@ -353,6 +386,7 @@ class TabBarView @JvmOverloads constructor(
             add(buttonLive)
             add(buttonCctvLive)
             add(buttonCctvVod)
+            add(buttonRadio)
             add(buttonHongguo)
             add(buttonMe)
             add(imageAvatar)
