@@ -1,5 +1,7 @@
 package com.myblbl.ui.adapter
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.annotation.SuppressLint
 import android.content.Context
 import android.view.LayoutInflater
@@ -15,6 +17,7 @@ import com.google.android.flexbox.FlexboxLayout
 import com.myblbl.R
 import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.ui.base.VideoRecyclerViewTuning
+import com.myblbl.core.ui.focus.FocusAutoSwitch
 import com.myblbl.core.ui.focus.tv.LinearTvFocusStrategy
 import com.myblbl.core.ui.focus.tv.TvDataChangeReason
 import com.myblbl.core.ui.focus.tv.TvListFocusController
@@ -48,6 +51,7 @@ internal class VideoDetailContentAdapter(
     private val onUgcEpisodeClick: (View, VideoModel) -> Unit,
     private val onUgcOrderToggle: () -> Unit,
     private val onRelatedVideoClick: (VideoModel) -> Unit,
+    private val onStaffMemberClick: (com.myblbl.model.video.detail.Staff) -> Unit = {},
     private val onDescriptionClick: (CharSequence) -> Unit,
     private val onBackFocus: () -> Boolean,
     private val onFollowClick: () -> Unit,
@@ -68,10 +72,17 @@ internal class VideoDetailContentAdapter(
             val tags: List<Tag>,
             val isLiked: Boolean,
             val isCoined: Boolean,
-            val isFavorited: Boolean
+            val isFavorited: Boolean,
+            // 本页内的互动增量（issue#142）：操作成功后在接口值上叠加，避免数字不跟随按钮状态
+            val likeDelta: Int = 0,
+            val coinDelta: Int = 0,
+            val favoriteDelta: Int = 0
         ) : Row
 
         data class Pages(val items: List<VideoModel>) : Row
+
+        /** 创作团队 lane（issue#151 联合投稿）：view.staff 全员，含角色（UP主/参演/…） */
+        data class Staff(val members: List<com.myblbl.model.video.detail.Staff>) : Row
 
         data class UgcSeason(
             val title: String,
@@ -103,6 +114,7 @@ internal class VideoDetailContentAdapter(
         return when (getItem(position)) {
             is Row.Header -> VIEW_TYPE_HEADER
             is Row.Pages -> VIEW_TYPE_PAGES
+            is Row.Staff -> VIEW_TYPE_STAFF
             is Row.UgcSeason -> VIEW_TYPE_UGC_SEASON
             is Row.Related -> VIEW_TYPE_RELATED
             is Row.TabBar -> VIEW_TYPE_TAB_BAR
@@ -133,6 +145,11 @@ internal class VideoDetailContentAdapter(
             VIEW_TYPE_PAGES -> PagesLaneViewHolder(
                 CellSeriesLaneBinding.inflate(inflater, parent, false),
                 onPageClick
+            )
+
+            VIEW_TYPE_STAFF -> StaffLaneViewHolder(
+                CellSeriesLaneBinding.inflate(inflater, parent, false),
+                onStaffMemberClick
             )
 
             VIEW_TYPE_UGC_SEASON -> UgcSeasonLaneViewHolder(
@@ -182,7 +199,7 @@ internal class VideoDetailContentAdapter(
                         parent.resources.getDimensionPixelSize(R.dimen.px30),
                         parent.resources.getDimensionPixelSize(R.dimen.px24)
                     )
-                    setTextColor(ContextCompat.getColor(context, R.color.subTextColor))
+                    setTextColor(resolveThemedTextColor(context, android.R.attr.textColorSecondary, 0xFFCCCCCC.toInt()))
                     setTextSize(0, parent.resources.getDimension(R.dimen.px28))
                     isFocusable = false
                     isClickable = false
@@ -204,8 +221,12 @@ internal class VideoDetailContentAdapter(
 
     override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
         when (val row = getItem(position)) {
-            is Row.Header -> (holder as VideoDetailHeadViewHolder).bind(row.view, row.tags, row.isLiked, row.isCoined, row.isFavorited)
+            is Row.Header -> (holder as VideoDetailHeadViewHolder).bind(
+                row.view, row.tags, row.isLiked, row.isCoined, row.isFavorited,
+                row.likeDelta, row.coinDelta, row.favoriteDelta
+            )
             is Row.Pages -> (holder as PagesLaneViewHolder).bind(row.items)
+            is Row.Staff -> (holder as StaffLaneViewHolder).bind(row.members)
             is Row.UgcSeason -> (holder as UgcSeasonLaneViewHolder).bind(row.title, row.items, row.isReverse, row.currentAid)
             is Row.Related -> (holder as RelatedLaneViewHolder).bind(row.items)
             is Row.TabBar -> (holder as TabBarViewHolder).bind(row.contentTabText, row.commentTabSelected, row.commentCountText)
@@ -242,6 +263,7 @@ internal class VideoDetailContentAdapter(
         private var currentTags: List<Tag> = emptyList()
         private var currentDescription: CharSequence = ""
         private var relationAttribute = 0
+        private var boundStat: com.myblbl.model.video.Stat? = null
 
         private var tripleActionTriggered = false
         private val tripleStartRunnable = Runnable {
@@ -354,7 +376,7 @@ internal class VideoDetailContentAdapter(
                 }
             }
 
-            val accentColor = ContextCompat.getColor(context, R.color.colorAccent)
+            val accentColor = resolveThemedTextColor(context, androidx.appcompat.R.attr.colorAccent, 0xFFBB86FC.toInt())
             val white = android.graphics.Color.WHITE
 
             binding.buttonPlay.onFocusChangeListener = View.OnFocusChangeListener { _, hasFocus ->
@@ -388,7 +410,16 @@ internal class VideoDetailContentAdapter(
                 onBackFocus()
         }
 
-        fun bind(view: VideoView, tags: List<Tag>, isLiked: Boolean, isCoined: Boolean, isFavorited: Boolean) {
+        fun bind(
+            view: VideoView,
+            tags: List<Tag>,
+            isLiked: Boolean,
+            isCoined: Boolean,
+            isFavorited: Boolean,
+            likeDelta: Int = 0,
+            coinDelta: Int = 0,
+            favoriteDelta: Int = 0
+        ) {
             ImageLoader.loadVideoCover(
                 imageView = binding.imageCover,
                 url = view.pic,
@@ -398,10 +429,20 @@ internal class VideoDetailContentAdapter(
 
             binding.textTitle.text = view.title
 
-            // 数据行：官方手机端样式（播放数/评论数/发布时间/正在看，图标+数字）
+            // 联合投稿「合作」标（issue#151）：staff 非空即联合投稿，紧跟 UP 名块右侧
+            binding.textCoopBadge.visibility =
+                if (view.staff.isNullOrEmpty()) View.GONE else View.VISIBLE
+
+            // 充电专属角标（issue#152）：详情接口下发 is_upower_* 字段（推荐/历史接口不下发），
+            // 与解锁状态无关——它是视频属性标示，已充电用户也显示
+            binding.badgeChargeExclusive.visibility =
+                if (view.isChargingExclusive) View.VISIBLE else View.GONE
+
+            // 数据行：官方手机端样式（播放数/弹幕数/发布时间/正在看），图标+数字组合；
+            // 第二位图标是弹幕（ic_video_danmaku），数字须取 stat.danmaku（旧代码误取 reply 评论数）
             val stat = view.stat
             binding.textStatView.text = stat?.let { formatCount(it.view) }.orEmpty()
-            binding.textStatReply.text = stat?.let { formatCount(it.reply) }.orEmpty()
+            binding.textStatReply.text = stat?.let { formatCount(it.danmaku) }.orEmpty()
             binding.textStatTime.text = if (view.pubDate > 0) {
                 TimeUtils.formatTime(view.pubDate)
             } else {
@@ -409,6 +450,10 @@ internal class VideoDetailContentAdapter(
             }
             binding.ivStatOnline.visibility = View.GONE
             binding.textStatOnline.visibility = View.GONE
+
+            // 互动数（issue#142）：点赞/投币/收藏，显示在对应操作图标下方；无 stat 时留空
+            boundStat = stat
+            updateStatCounts(likeDelta, coinDelta, favoriteDelta)
 
             val owner = view.owner
             if (owner != null) {
@@ -534,33 +579,51 @@ internal class VideoDetailContentAdapter(
                 ContextCompat.getColor(context, R.color.pink)
             )
             val default = android.content.res.ColorStateList.valueOf(
-                ContextCompat.getColor(context, R.color.textColor)
+                resolveThemedTextColor(context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
             )
             binding.buttonLike.imageTintList = if (isLiked) pink else default
             binding.buttonCoin.imageTintList = if (isCoined) pink else default
             binding.buttonFavorite.imageTintList = if (isFavorited) pink else default
         }
 
+        /** 互动数（issue#142）：按接口值 + 本页增量刷新图标下方数字，不触发整表重建。 */
+        fun updateStatCounts(likeDelta: Int = 0, coinDelta: Int = 0, favoriteDelta: Int = 0) {
+            val stat = boundStat ?: run {
+                binding.textLikeCount.text = ""
+                binding.textCoinCount.text = ""
+                binding.textFavoriteCount.text = ""
+                return
+            }
+            binding.textLikeCount.text = formatCount((stat.like + likeDelta).coerceAtLeast(0))
+            binding.textCoinCount.text = formatCount((stat.coin + coinDelta).coerceAtLeast(0))
+            binding.textFavoriteCount.text = formatCount((stat.favorite + favoriteDelta).coerceAtLeast(0))
+        }
+
         fun updateFollowState(attribute: Int) {
             relationAttribute = attribute
             val isMutual = attribute == 6
             val isFollowing = attribute == 2 || attribute == 6
-            val white = ContextCompat.getColorStateList(context, android.R.color.white)
+            // 按钮底色走 ?attr/buttonBackgroundColor（白/粉浅主题为浅灰底），文字/图标必须跟随主题：
+            // 浅主题深色、深主题白色；写死白色会让浅主题下白底白字不可见（issue#166）
+            val buttonTextColor = resolveThemedTextColor(
+                context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt()
+            )
+            val tint = android.content.res.ColorStateList.valueOf(buttonTextColor)
             if (isMutual) {
                 binding.textFollow.text = context.getString(R.string.follow_as_friend)
-                binding.textFollow.setTextColor(ContextCompat.getColor(context, android.R.color.white))
+                binding.textFollow.setTextColor(buttonTextColor)
                 binding.iconFollow.setImageResource(R.drawable.ic_check)
-                binding.iconFollow.imageTintList = white
+                binding.iconFollow.imageTintList = tint
             } else if (isFollowing) {
                 binding.textFollow.text = context.getString(R.string.followed)
-                binding.textFollow.setTextColor(ContextCompat.getColor(context, android.R.color.white))
+                binding.textFollow.setTextColor(buttonTextColor)
                 binding.iconFollow.setImageResource(R.drawable.ic_check)
-                binding.iconFollow.imageTintList = white
+                binding.iconFollow.imageTintList = tint
             } else {
                 binding.textFollow.text = context.getString(R.string.follow)
-                binding.textFollow.setTextColor(ContextCompat.getColor(context, android.R.color.white))
+                binding.textFollow.setTextColor(buttonTextColor)
                 binding.iconFollow.setImageResource(R.drawable.ic_plus)
-                binding.iconFollow.imageTintList = white
+                binding.iconFollow.imageTintList = tint
             }
         }
 
@@ -732,6 +795,8 @@ internal class VideoDetailContentAdapter(
         private val upperRowIsLane: (RecyclerView.ViewHolder) -> Boolean
     ) : RecyclerView.ViewHolder(binding.root) {
 
+        val innerRecyclerView: RecyclerView get() = binding.recyclerView
+
         private var tvFocusController: TvListFocusController? = null
         private val videoAdapter = VideoAdapter(
             itemWidthPx = ScreenUtils.getScreenWidth(binding.root.context) / 5,
@@ -778,6 +843,60 @@ internal class VideoDetailContentAdapter(
                 "related bind setData reason=$reason oldCount=${videoAdapter.contentCount()} newCount=${items.size}"
             )
             videoAdapter.setData(items) {
+                tvFocusController?.onDataChanged(reason)
+            }
+        }
+    }
+
+    /**
+     * 创作团队横滑 lane（issue#151 联合投稿）：成员竖卡（头像+名字+角色），点击弹
+     * UP 详情（与头部 UP 行同款弹窗）。位于 Header 之后 Tab 栏之前，上/下键均放行
+     * 系统几何搜索（正上方=Header 元素、正下方=Tab 栏，无同列 lane 干扰）。
+     */
+    class StaffLaneViewHolder(
+        private val binding: CellSeriesLaneBinding,
+        onMemberClick: (com.myblbl.model.video.detail.Staff) -> Unit
+    ) : RecyclerView.ViewHolder(binding.root) {
+
+        val innerRecyclerView: RecyclerView get() = binding.recyclerView
+
+        private var tvFocusController: TvListFocusController? = null
+        private var lastMembers: List<com.myblbl.model.video.detail.Staff>? = null
+        private val memberAdapter = StaffMemberAdapter(onMemberClick)
+
+        init {
+            memberAdapter.setShowLoadMore(false)
+            binding.recyclerView.layoutManager =
+                LinearLayoutManager(binding.root.context, RecyclerView.HORIZONTAL, false)
+            binding.recyclerView.adapter = memberAdapter
+            // StaffMemberAdapter 自增 viewType，桶跨实例永不命中：不挂全局 sharedVideoPool，
+            // 走私有池随详情页销毁释放，防孤儿桶泄漏
+            VideoRecyclerViewTuning.apply(
+                binding.recyclerView,
+                memberAdapter,
+                recycledViewPool = null
+            )
+            tvFocusController = TvListFocusController(
+                recyclerView = binding.recyclerView,
+                adapter = memberAdapter,
+                strategy = LinearTvFocusStrategy(RecyclerView.HORIZONTAL),
+                canLoadMore = { false },
+                loadMore = {},
+                restoreAppendFocusFromOutside = true,
+                restoreFocusOnFocusedDetach = true,
+                debugName = "detail-staff"
+            )
+            binding.recyclerView.isFocusable = false
+            binding.buttonOrder.visibility = View.GONE
+            bindBackButtonOnScroll(binding.recyclerView)
+        }
+
+        fun bind(members: List<com.myblbl.model.video.detail.Staff>) {
+            binding.topTitle.text = binding.root.context.getString(R.string.detail_creation_team)
+            if (lastMembers === members) return
+            lastMembers = members
+            val reason = dataChangeReasonFor(memberAdapter.contentCount(), members.size)
+            memberAdapter.setData(members) {
                 tvFocusController?.onDataChanged(reason)
             }
         }
@@ -851,6 +970,7 @@ internal class VideoDetailContentAdapter(
 
         private const val VIEW_TYPE_HEADER = 0
         private const val VIEW_TYPE_PAGES = 1
+        private const val VIEW_TYPE_STAFF = 8
         private const val VIEW_TYPE_UGC_SEASON = 2
         private const val VIEW_TYPE_RELATED = 3
         private const val VIEW_TYPE_TAB_BAR = 4
@@ -897,6 +1017,7 @@ internal class VideoDetailContentAdapter(
                 return when (row) {
                     is Row.Header -> "header"
                     is Row.Pages -> "pages"
+                    is Row.Staff -> "staff"
                     is Row.UgcSeason -> "ugc_season"
                     is Row.Related -> "related"
                     is Row.TabBar -> "tab_bar"
@@ -923,16 +1044,47 @@ internal class VideoDetailContentAdapter(
     ) : RecyclerView.ViewHolder(binding.root) {
 
         private var commentTabSelected = false
+        private var autoSwitchToken = 0
 
         /** 上一次绑定的选中态：null=首次绑定（横条直接定位），翻转=切换（滑动动画）。 */
         private var lastSelected: Boolean? = null
 
         init {
-            binding.tabContent.setOnClickListener { onTabSelected(false) }
-            binding.tabComment.setOnClickListener { onTabSelected(true) }
-            val focusTextRefresher = View.OnFocusChangeListener { _, _ -> applyTextColors() }
-            binding.tabContent.onFocusChangeListener = focusTextRefresher
-            binding.tabComment.onFocusChangeListener = focusTextRefresher
+            binding.tabContent.setOnClickListener {
+                autoSwitchToken++
+                onTabSelected(false)
+            }
+            binding.tabComment.setOnClickListener {
+                autoSwitchToken++
+                onTabSelected(true)
+            }
+            fun bindTabFocus(tabView: View, targetCommentTab: Boolean) {
+                tabView.setOnFocusChangeListener { v, hasFocus ->
+                    applyTextColors()
+                    if (hasFocus) {
+                        if (FocusAutoSwitch.enabled() && commentTabSelected != targetCommentTab) {
+                            val token = ++autoSwitchToken
+                            v.postDelayed({
+                                if (token != autoSwitchToken) return@postDelayed
+                                if (!v.isAttachedToWindow || !v.hasFocus()) return@postDelayed
+                                if (commentTabSelected != targetCommentTab) {
+                                    onTabSelected(targetCommentTab)
+                                }
+                            }, FocusAutoSwitch.DWELL_DELAY_MS)
+                        }
+                    } else {
+                        autoSwitchToken++
+                    }
+                }
+            }
+            bindTabFocus(binding.tabContent, targetCommentTab = false)
+            bindTabFocus(binding.tabComment, targetCommentTab = true)
+            binding.root.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    autoSwitchToken++
+                }
+            })
             val downNavigation = View.OnKeyListener { _, keyCode, event ->
                 if (keyCode != android.view.KeyEvent.KEYCODE_DPAD_DOWN ||
                     event.action != android.view.KeyEvent.ACTION_DOWN
@@ -994,8 +1146,8 @@ internal class VideoDetailContentAdapter(
         /** 焦点 tab 文字提亮白（同首页惯例）；失焦按各自选中态取色。 */
         private fun applyTextColors() {
             val context = binding.root.context
-            val focusedColor = ContextCompat.getColor(context, R.color.textColor)
-            val unselectedColor = ContextCompat.getColor(context, R.color.subTextColor)
+            val focusedColor = resolveThemedTextColor(context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
+            val unselectedColor = resolveThemedTextColor(context, android.R.attr.textColorSecondary, 0xFFCCCCCC.toInt())
             binding.textTabContent.setTextColor(
                 when {
                     binding.tabContent.hasFocus() -> focusedColor
@@ -1057,8 +1209,8 @@ internal class VideoDetailContentAdapter(
         }
 
         fun bind(sortNewSelected: Boolean) {
-            val selected = ContextCompat.getColor(binding.root.context, R.color.textColor)
-            val unselected = ContextCompat.getColor(binding.root.context, R.color.subTextColor)
+            val selected = resolveThemedTextColor(binding.root.context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
+            val unselected = resolveThemedTextColor(binding.root.context, android.R.attr.textColorSecondary, 0xFFCCCCCC.toInt())
             binding.sortHot.isSelected = !sortNewSelected
             binding.sortNew.isSelected = sortNewSelected
             binding.sortHot.setTextColor(if (sortNewSelected) unselected else selected)

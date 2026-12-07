@@ -121,7 +121,7 @@ static jstring ysp_call(JNIEnv* env, void (*function)(u32)) {
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_tokenRnd(JNIEnv* env, jclass clazz,
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_tokenRnd(JNIEnv* env, jclass clazz,
     jstring guid, jstring timestamp) {
   (void) clazz;
   pthread_once(&g_once, ysp_initialize);
@@ -140,7 +140,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_tokenRnd(JNIEnv* env, jclass cla
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_signature(JNIEnv* env, jclass clazz,
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_signature(JNIEnv* env, jclass clazz,
     jstring guid, jstring token, jstring input) {
   (void) clazz;
   pthread_once(&g_once, ysp_initialize);

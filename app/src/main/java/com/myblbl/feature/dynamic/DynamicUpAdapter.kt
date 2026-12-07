@@ -8,12 +8,16 @@ import androidx.recyclerview.widget.RecyclerView
 import com.myblbl.R
 import com.myblbl.databinding.CellFollowingBinding
 import com.myblbl.model.user.FollowingModel
+import com.myblbl.core.ui.focus.FocusAutoSwitch
 import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.core.ui.user.UserBadgeText
 import com.myblbl.core.ui.user.UserBadgesStore
+import java.lang.ref.WeakReference
 
 class DynamicUpAdapter(
     private val onItemClick: (FollowingModel) -> Unit,
+    // 长按 OK 打开 UP 主主页（issue#158）；「全部动态」条目（mid=0）无主页不响应
+    private val onItemLongClick: ((FollowingModel) -> Unit)? = null,
     private val onItemFocused: (() -> Unit)? = null,
     private val onLeftEdge: () -> Boolean = { false },
     private val onRightEdge: () -> Boolean = { false },
@@ -22,6 +26,8 @@ class DynamicUpAdapter(
     private val items = ArrayList<FollowingModel>()
     private var selectedPosition = 0
     private var avatarLoadsEnabled = false
+    private var autoSwitchToken = 0
+    private var pendingAutoSwitchHolder: WeakReference<ViewHolder>? = null
 
     init {
         setHasStableIds(true)
@@ -81,21 +87,71 @@ class DynamicUpAdapter(
         holder.bind(items[position], position == selectedPosition)
     }
 
+    override fun onViewRecycled(holder: ViewHolder) {
+        super.onViewRecycled(holder)
+        if (pendingAutoSwitchHolder?.get() === holder) {
+            pendingAutoSwitchHolder = null
+            autoSwitchToken++
+        }
+    }
+
+    override fun onDetachedFromRecyclerView(recyclerView: RecyclerView) {
+        super.onDetachedFromRecyclerView(recyclerView)
+        pendingAutoSwitchHolder = null
+        autoSwitchToken++
+    }
+
     inner class ViewHolder(
         private val binding: CellFollowingBinding
     ) : RecyclerView.ViewHolder(binding.root) {
 
         init {
             binding.root.setOnClickListener {
+                pendingAutoSwitchHolder = null
+                autoSwitchToken++
                 val position = bindingAdapterPosition
                 if (position != RecyclerView.NO_POSITION) {
                     items.getOrNull(position)?.let(onItemClick)
                 }
             }
-            binding.root.setOnFocusChangeListener { _, hasFocus ->
+            binding.root.setOnLongClickListener {
+                val position = bindingAdapterPosition
+                val up = position.takeIf { it != RecyclerView.NO_POSITION }
+                    ?.let { items.getOrNull(it) }
+                if (up != null && up.mid > 0L && onItemLongClick != null) {
+                    onItemLongClick.invoke(up)
+                    true
+                } else {
+                    // 不消费（含「全部动态」）：长按落空时回退为普通点击筛选
+                    false
+                }
+            }
+            binding.root.setOnFocusChangeListener { v, hasFocus ->
                 binding.textName.isSelected = hasFocus
                 if (hasFocus) {
                     onItemFocused?.invoke()
+                    if (FocusAutoSwitch.enabled()) {
+                        val pos = bindingAdapterPosition
+                        if (pos != RecyclerView.NO_POSITION && pos != selectedPosition) {
+                            val token = ++autoSwitchToken
+                            pendingAutoSwitchHolder = WeakReference(this)
+                            v.postDelayed({
+                                if (token != autoSwitchToken) return@postDelayed
+                                pendingAutoSwitchHolder = null
+                                if (!v.isAttachedToWindow || !v.hasFocus()) return@postDelayed
+                                val livePos = bindingAdapterPosition
+                                if (livePos == RecyclerView.NO_POSITION || livePos == selectedPosition) {
+                                    return@postDelayed
+                                }
+                                items.getOrNull(livePos)?.let(onItemClick)
+                            }, FocusAutoSwitch.DWELL_DELAY_MS)
+                        }
+                    }
+                } else {
+                    if (pendingAutoSwitchHolder?.get() === this) {
+                        pendingAutoSwitchHolder = null
+                        autoSwitchToken++
+                    }
                 }
             }
             binding.root.setOnKeyListener { _, keyCode, event ->

@@ -15,6 +15,7 @@ import com.myblbl.R
 import com.myblbl.databinding.FragmentFavoriteDetailBinding
 import com.myblbl.event.AppEventHub
 import com.myblbl.network.session.NetworkSessionGateway
+import com.myblbl.network.userHttpMessage
 import com.myblbl.repository.FavoriteRepository
 import com.myblbl.ui.adapter.FavoriteHistoryAdapter
 import com.myblbl.core.ui.base.BaseFragment
@@ -385,7 +386,7 @@ class FavoriteDetailFragment : BaseFragment<FragmentFavoriteDetailBinding>() {
                 }
             }.onFailure { e ->
                 rollbackPage()
-                handleLoadError(getString(R.string.load_failed_format, e.message))
+                handleLoadError(getString(R.string.load_failed_format, e.userHttpMessage(requireContext())))
             }
         }
     }

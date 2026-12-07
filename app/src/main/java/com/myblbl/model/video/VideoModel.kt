@@ -10,7 +10,10 @@ import com.myblbl.model.user.OfficialVerifySimple
 import org.json.JSONObject
 
 data class VideoModel(
-    @SerializedName(value = "aid", alternate = ["id"])
+    // 不做 alternate=["id"]：PGC 系接口（season/section 的条目）同时下发 aid 与 id
+    // （id=episode id），Gson 按出现顺序后者覆盖，会把真实 aid 覆盖成 ep id，
+    // 导致花絮/PV 按 UGC 稿件回落播放时主键错误（issue#135）。
+    @SerializedName("aid")
     val aid: Long = 0,
     
     @SerializedName("bvid")
@@ -73,6 +76,13 @@ data class VideoModel(
     /** 推荐理由文案（官方挑的最显著互动数："4万点赞"/"1万投币"/"已关注"），卡片角标显示 */
     @SerializedName("rcmd_reason")
     val rcmdReason: String = "",
+
+    /**
+     * 动态页右上角标文案（issue#151）：单 UP 动态流条目的 badge.text（「投稿视频/
+     * 动态视频」）。B 站不下发同名 JSON 键，由 polymer feed/space 映射层运行时赋值，
+     * 其余接口条目恒为空串不显角标。
+     */
+    val dynamicBadgeText: String = "",
     
     @SerializedName("tname")
     val typeName: String = "",
@@ -158,6 +168,18 @@ data class VideoModel(
     @JsonAdapter(FlexibleBooleanAdapter::class)
     val isSteinsGate: Boolean = false,
 
+    /**
+     * 联合投稿（合作视频）标记（issue#157）。字段位置随接口而异，两路取或：
+     * - 顶层：搜索（is_union_video）、UP 空间投稿（is_union_video）、关注动态
+     *   （desktop feed/video，is_cooperation）；
+     * - rights.is_cooperation：稍后观看（x/v2/history/toview）放在 rights 子对象里。
+     * 首页推荐、热门、排行、相关推荐、历史、收藏、单 UP 动态流都没有该字段，恒
+     * false 不显示角标——不做逐卡请求 view 换 staff 的兜底。
+     */
+    @SerializedName(value = "is_union_video", alternate = ["is_cooperation"])
+    @JsonAdapter(FlexibleBooleanAdapter::class)
+    private val isUnionVideoFlag: Boolean = false,
+
     @SerializedName("privilege_type")
     val privilegeType: Int = 0,
 
@@ -169,6 +191,10 @@ data class VideoModel(
                 || elecArcType == 1 || elecArcBadge == "充电专属"
     }
     val isChargingExclusive: Boolean get() = _cachedIsChargingExclusive
+
+    /** 联合投稿（合作视频）合并判定：顶层 flag（搜索/空间/关注动态）或 rights.is_cooperation（稍后观看） */
+    val isUnionVideo: Boolean
+        get() = isUnionVideoFlag || rights?.isCooperation == 1
 
     val isPortrait: Boolean
         get() = dimension?.isPortrait == true
@@ -263,38 +289,28 @@ data class VideoModel(
 
     private fun parseBangumiSeasonIdFromRedirectUrl(): Long {
         val url = redirectUrl
-        // 兼容两种形态：网页链接 /bangumi/play/ss28747 与深链 bilibili://bangumi/season/28747
-        // （历史记录 PGC 条目的 uri 即深链形态）
-        if (!url.contains("/bangumi/play/ss") && !url.contains("/bangumi/season/")) {
+        if (!url.contains("/bangumi/play/ss")) {
             return 0L
         }
-        val seasonId = (if (url.contains("/bangumi/play/ss")) {
-            url.substringAfter("/bangumi/play/ss", "")
-        } else {
-            url.substringAfter("/bangumi/season/", "")
-        }).takeWhile { it.isDigit() }
+        val seasonId = url.substringAfter("/bangumi/play/ss", "")
+            .takeWhile { it.isDigit() }
         return seasonId.toLongOrNull() ?: 0L
     }
 
     private fun parseBangumiEpIdFromRedirectUrl(): Long {
         val url = redirectUrl
-        // 兼容深链形态 bilibili://bangumi/ep/6707740（历史记录 PGC 条目）
-        if (!url.contains("/bangumi/play/ep") && !url.contains("/bangumi/ep/")) {
+        if (!url.contains("/bangumi/play/ep")) {
             return 0L
         }
-        val epId = (if (url.contains("/bangumi/play/ep")) {
-            url.substringAfter("/bangumi/play/ep", "")
-        } else {
-            url.substringAfter("/bangumi/ep/", "")
-        }).takeWhile { it.isDigit() }
+        val epId = url.substringAfter("/bangumi/play/ep", "")
+            .takeWhile { it.isDigit() }
         return epId.toLongOrNull() ?: 0L
     }
 
     companion object {
         fun fromJson(obj: JSONObject): VideoModel {
             val statObj = obj.optJSONObject("stat")
-            // region/feed/rcmd 等分区接口的 UP 主字段名为 author（mid/name，无 face），与 owner 同义
-            val ownerObj = obj.optJSONObject("owner") ?: obj.optJSONObject("author")
+            val ownerObj = obj.optJSONObject("owner")
             val bangumiObj = obj.optJSONObject("bangumi")
             val dimensionObj = obj.optJSONObject("dimension")
             val rightsObj = obj.optJSONObject("rights")
@@ -361,28 +377,6 @@ data class VideoModel(
                 is String -> value == "1" || value.equals("true", ignoreCase = true)
                 else -> false
             }
-        }
-
-        /**
-         * 剧集排行榜条目（pgc/season/rank/list 的 data.list 项，bilibili-API-collect
-         * docs/bangumi/season_index.md"获取剧集排行榜"章节）：season 级数据无 aid/bvid/时长，
-         * season_id/url 落入 sid/redirectUrl 后由 playbackSeasonId 派生 PGC 身份，
-         * 供剧集详情页跳转；new_ep.index_show（更新进度）落入 desc 备展示。
-         * badge（"大会员"/"出品"等角标）不映射 typeName——分类页卡片与其他板块
-         * 展示保持一致（纯标题，无附加角标文案）。
-         */
-        fun fromPgcSeasonJson(obj: JSONObject): VideoModel {
-            val statObj = obj.optJSONObject("stat")
-            val newEpObj = obj.optJSONObject("new_ep")
-            return VideoModel(
-                title = obj.optString("title", ""),
-                cover = obj.optString("cover", ""),
-                desc = newEpObj?.optString("index_show", "") ?: obj.optString("desc", ""),
-                sid = obj.optLong("season_id", 0),
-                seasonType = obj.optInt("season_type", 0),
-                redirectUrl = obj.optString("url", ""),
-                stat = statObj?.let { Stat.fromJson(it) }
-            )
         }
     }
 }
@@ -495,7 +489,10 @@ data class VideoRights(
     @SerializedName("ugc_pay")
     val ugcPay: Int = 0,
     @SerializedName("arc_pay")
-    val arcPay: Int = 0
+    val arcPay: Int = 0,
+    /** 联合投稿标记（issue#157）：稍后观看 toview 等接口把 is_cooperation 放在 rights 子对象 */
+    @SerializedName("is_cooperation")
+    val isCooperation: Int = 0
 ) {
     companion object {
         fun fromJson(obj: JSONObject): VideoRights {
@@ -504,7 +501,8 @@ data class VideoRights(
                 autoplay = obj.optInt("autoplay", 1),
                 pay = obj.optInt("pay", 0),
                 ugcPay = obj.optInt("ugc_pay", 0),
-                arcPay = obj.optInt("arc_pay", 0)
+                arcPay = obj.optInt("arc_pay", 0),
+                isCooperation = obj.optInt("is_cooperation", 0)
             )
         }
     }

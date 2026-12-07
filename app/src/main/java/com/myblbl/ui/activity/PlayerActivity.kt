@@ -10,11 +10,11 @@ import android.content.Intent
 import androidx.core.app.ActivityOptionsCompat
 import android.os.Build
 import android.os.Bundle
-import android.os.Looper
 import android.os.SystemClock
-import android.util.Printer
+import android.graphics.Rect
 import android.util.TypedValue
 import android.view.Choreographer
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -31,6 +31,9 @@ import androidx.appcompat.widget.AppCompatImageView
 import androidx.core.view.isVisible
 
 import androidx.lifecycle.lifecycleScope
+import com.myblbl.feature.player.CdnAdaptiveSchedulerHost
+import com.myblbl.feature.player.VideoFrameHeartbeat
+import com.myblbl.feature.player.snapshotPlaybackDiag
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -44,6 +47,8 @@ import androidx.recyclerview.widget.RecyclerView
 import com.myblbl.R
 import com.myblbl.core.common.content.ContentFilter
 import com.myblbl.core.common.log.AppLog
+import com.myblbl.core.common.log.MainThreadJankMonitor
+import com.myblbl.core.common.settings.ExitDoubleConfirm
 import com.myblbl.feature.player.viewpoint.ChapterSegmentBarView
 import com.myblbl.feature.player.viewpoint.ViewPointSegments
 import com.myblbl.core.ui.base.BaseActivity
@@ -56,6 +61,9 @@ import com.myblbl.feature.cast.NvaPlayerBridge
 import com.myblbl.feature.cast.NvaPlayerSnapshot
 import com.myblbl.feature.cast.NvaQnOption
 import com.myblbl.feature.player.PlayerInstancePool
+import com.myblbl.feature.player.session.PlaybackService
+import com.myblbl.feature.player.session.PlaybackSessionCoordinator
+import com.myblbl.feature.player.session.PlaybackSessionInfo
 import com.myblbl.feature.player.PlaybackStartSeekResolver
 import com.myblbl.feature.player.PlaybackStartupTrace
 import com.myblbl.feature.player.PlaybackUiCoordinator
@@ -88,6 +96,14 @@ import com.myblbl.model.video.quality.AudioQuality
 import com.myblbl.model.video.quality.VideoCodecEnum
 import com.myblbl.model.video.quality.VideoQuality
 import com.myblbl.ui.adapter.VideoAdapter
+import com.myblbl.feature.player.settings.SubtitleDefaultMode
+import com.myblbl.feature.player.shortcut.PlayerShortcutAction
+import com.myblbl.feature.player.shortcut.PlayerShortcutKeyDispatcher
+import com.myblbl.feature.player.shortcut.ShortcutSettingKeys
+import com.myblbl.feature.player.shortcut.hasTextInputFocus
+import com.myblbl.feature.player.shortcut.showShortcutChoiceDialog
+import com.myblbl.feature.player.speed.PlaybackSpeedPolicy
+import com.myblbl.core.common.ext.localizedSettingLabel
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import org.koin.androidx.viewmodel.ext.android.viewModel
@@ -110,6 +126,8 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         private const val EXTRA_START_EPISODE = "player_start_episode"
         private const val EXTRA_STARTUP_TRACE_ID = "player_startup_trace_id"
         private const val EXTRA_STARTUP_TRACE_START_MS = "player_startup_trace_start_ms"
+        // 出窗判定容差：seek 回退/重播后 remaining 抬升超过它才取消提前弹的卡（正常播放 remaining 单调减不误伤）
+        private const val AUTO_NEXT_PREQUEUE_TOLERANCE_MS = 1000L
         /** 青少年模式-公益广告锁死模式：屏蔽所有操作，播完自动退出。 */
         private const val EXTRA_PSAS_LOCKED = "player_psas_locked"
         /** 期望清晰度 qn（手机投屏下发；0=无偏好，走默认清晰度设置）。 */
@@ -261,6 +279,18 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
     private val viewModel: VideoPlayerViewModel by viewModel()
 
     private var player: ExoPlayer? = null
+
+    // CDN 预测性调度（双宿主共用 Host，见 CdnAdaptiveSchedulerHost）
+    private var cdnAdaptiveSchedulerHost: CdnAdaptiveSchedulerHost? = null
+
+    private fun startCdnAdaptiveScheduler() {
+        cdnAdaptiveSchedulerHost = CdnAdaptiveSchedulerHost(
+            lifecycleOwner = this,
+            playerProvider = { player },
+            viewModelProvider = { viewModel }
+        ).also { it.start() }
+    }
+
     private val uiCoordinator = PlaybackUiCoordinator()
 
     /**
@@ -459,6 +489,13 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         resumePlaybackIfNeeded()
     }
 
+    // ===== 片尾提前连播（弹卡时机=剩余时长等于倒计时总长，数完正好衔接切集）=====
+    /** 本视频剩余窗口内只尝试构建一次提前连播计划（防 500ms 轮询重复构建/刷日志），出窗重置 */
+    private var autoNextPrequeueChecked = false
+
+    /** 用户在片尾提前倒计时中按过 BACK：本视频播完不再自动连播（避免取消后 ENDED 又重新弹卡重数） */
+    private var autoNextCancelledByUser = false
+
     private val progressCoordinator = VideoPlayerProgressCoordinator(
         playerProvider = { player },
         // 常驻进度显示（细条或章节分段条）任一可见时才高频发布位置状态（节流）；
@@ -467,17 +504,22 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             bottomProgressBar.isVisible || (::chapterSegmentBar.isInitialized && chapterSegmentBar.isVisible)
         },
         onProgressPublished = { positionMs, durationMs, publishProgressState ->
-            viewModel.updatePlaybackPosition(positionMs, durationMs, publishProgressState)
+            val progressAccepted =
+                viewModel.updatePlaybackPosition(positionMs, durationMs, publishProgressState)
             // 空降静音片段到点恢复（独立于 publish 节奏，每轮 500ms 检查）
             val restoreAt = sponsorMuteRestoreAtMs
             if (restoreAt != null && positionMs >= restoreAt) {
                 restoreSponsorMuteVolumeIfNeeded()
             }
-            if (publishProgressState) {
+            // 归属校验不通过（换源完成前 player 仍挂上个视频的源）时不刷新常驻进度条：
+            // VM 已丢弃这条进度，UI 必须用同一条判据，否则新视频打开会先画出上个视频的
+            // 进度，等新源挂载后才跳正。细条与章节条共用 latest，这里一次收口。
+            if (publishProgressState && progressAccepted) {
                 latestPlaybackPositionMs = positionMs.coerceAtLeast(0L)
                 latestPlaybackDurationMs = durationMs.coerceAtLeast(0L)
                 renderBottomProgressBar()
             }
+            maybePrequeueAutoNext(positionMs, durationMs)
         },
         onPlaybackPositionChanged = { positionMs ->
             playerView.syncDanmakuPosition(positionMs)
@@ -485,6 +527,9 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         },
         onPlaybackStalled = { positionMs, stalledMs ->
             recoverFromPlaybackStall(positionMs, stalledMs)
+        },
+        onNetworkStalled = { positionMs, stalledMs ->
+            onNetworkStallDetected(positionMs, stalledMs)
         },
         onHeartbeatTick = {
             viewModel.reportPlaybackHeartbeat()
@@ -511,6 +556,8 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         sponsorMutedOriginalVolume = null
         sponsorMuteRestoreAtMs = null
     }
+
+    private val videoFrameHeartbeat = VideoFrameHeartbeat()
 
     private val playerPerfListener = object : AnalyticsListener {
         // 当前视频流规格缓存：掉帧(video_dropped_frames)行尾自动附带，
@@ -672,14 +719,21 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         ) {
             if (frameCount <= 0) return
             val avgOffsetMs = totalProcessingOffsetUs / frameCount / 1000L
-            if (avgOffsetMs > 20L) {
-                AppLog.w(
-                    "PlaybackPerf",
-                    "video_frame_offset pos=${eventTime.eventPlaybackPositionMs}ms " +
-                        "avgOffsetMs=${avgOffsetMs} frames=${frameCount}"
-                )
-            }
+            // 迟到（负数）同样是关键信号：视频帧 PTS 落后播放时钟时会被判迟到并 skip，
+            // 表现为"画面定格、声音正常、位置继续涨"（峰米实测 skipped=46）。
+            // 只记负数曾让这类故障在日志里完全隐形，这里两侧都记，2s 节流防刷屏。
+            if (avgOffsetMs <= 20L && avgOffsetMs >= -100L) return
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (now - lastFrameOffsetLogAtMs < 2_000L) return
+            lastFrameOffsetLogAtMs = now
+            AppLog.w(
+                "PlaybackPerf",
+                "video_frame_offset pos=${eventTime.eventPlaybackPositionMs}ms " +
+                    "avgOffsetMs=${avgOffsetMs} frames=${frameCount} video=$lastVideoFormatDesc"
+            )
         }
+
+        private var lastFrameOffsetLogAtMs: Long = 0L
     }
 
     private val playerListener = object : Player.Listener {
@@ -692,6 +746,8 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                 Player.STATE_READY -> {
                     // 非无缝切换重建完成后回到 READY，撤掉「画质切换中」提示
                     if (::playerView.isInitialized) playerView.hideQualitySwitchingHint()
+                    // 标题/UP 名此时才齐全，刷新媒体会话信息（幂等）
+                    attachPlaybackSession()
                     startupTrace
                         ?.takeIf { !it.readyLogged }
                         ?.also {
@@ -702,7 +758,9 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                         playerView.resumeDanmaku()
                     }
                     maybeShowPreviewHint()
-                    hideNextPreview()
+                    // 片尾提前弹的连播卡不受 rebuffer 重进 READY 影响（缓冲一下卡就没了）；
+                    // 其余场景（切集/重播/取消后）hasPendingAction=false，清卡幂等。
+                    if (!autoPlayController.hasPendingAction) hideNextPreview()
                 }
                 Player.STATE_ENDED -> {
                     viewModel.setLoading(false)
@@ -724,11 +782,24 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                         playerView.showController()
                         return
                     }
+                    // 充电专属未解锁（issue#152）：playurl 只下发试看片段，完整时长≫试看长度，
+                    // 未解锁不可能播完——ENDED 即试看到点，同 PGC 试看停控制器不连播
+                    if (viewModel.isChargeExclusiveTrial) {
+                        AppLog.i(TAG, "charge exclusive trial ended, show controller instead of autoplay")
+                        AppToast.show(applicationContext, R.string.player_charge_ended_hint, Toast.LENGTH_LONG)
+                        playerView.showController()
+                        return
+                    }
                     handlePlaybackEnded()
                 }
                 Player.STATE_IDLE -> {
                     viewModel.setLoading(false)
                     playerView.pauseDanmaku()
+                    // 换源/切集/出错重建（IDLE）：旧目标的连播倒计时一律作废，
+                    // 否则片尾提前倒计时的挂起目标会在新视频播完时错误触发。
+                    if (autoPlayController.hasPendingAction) {
+                        autoPlayController.cancelPendingAction()
+                    }
                 }
             }
             // CDN 健康分事件回流（READY/BUFFERING），seek 态由宿主判定后传入。
@@ -768,13 +839,14 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
     }
 
     private var initialized = false
+    private var jankMonitorToken: MainThreadJankMonitor.Token? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 进入播放会话即作废「我的」预取缓存（历史/稍后观看；本次进程内永久失效，prewarm 只跑一次）：
         // 播放会推进服务端历史，启动时预取的旧快照若被消费会把新进度顶回旧的
         personalFeedPrewarmer.invalidatePlaybackSensitiveCache()
-        installMainThreadJankMonitor()
+        jankMonitorToken = MainThreadJankMonitor.attach("Player", thresholdMs = 10L)
         installFrameStageProbe()
         handleIntent(intent)
     }
@@ -1032,7 +1104,11 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             canExecutePendingAction = { player?.playbackState == Player.STATE_ENDED },
             onExecutePendingSession = { sessionId ->
                 // 公益广告锁死模式：禁止连播下一个，由 STATE_ENDED 直接 finish
-                if (!psasLocked) viewModel.playContinuation(sessionId)
+                // 连播真正切换时登记 currentVideo（倒计时取消则不登记），
+                // 否则 detail 回调以旧视频为 base 合并，评论区仍指向上一个视频
+                if (!psasLocked) {
+                    viewModel.playContinuation(sessionId)?.let(sessionCoordinator::updateCurrentVideo)
+                }
             },
             onPendingActionCleared = { viewModel.clearPendingContinuation() }
         )
@@ -1078,7 +1154,9 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                     toast(getString(R.string.activity_teen_mode_blocked_video))
                 } else {
                     playerView.hideController()
-                    viewModel.playEpisode(index)
+                    // 切集后登记当前身份：就地切集（番剧同季/同稿件分P）不重拉 detail，
+                    // 不登记评论区等会停留在上一集（issue#137）
+                    sessionCoordinator.updateCurrentEpisode(viewModel.playEpisode(index))
                 }
             },
             onPlayRelatedVideo = { video, playQueue ->
@@ -1093,7 +1171,18 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             },
             onOpenFragmentFromHost = { _, _ -> },
             onHideNextPreview = { autoPlayController.hideNextPreview() },
-            isViewActive = { true }
+            isViewActive = { true },
+            onPanelDismissedFocusIntercept = {
+                // 播完推荐页已在面板后面等着（如评论区开着时视频播完）：
+                // 关掉面板后焦点交给重播按钮，而不是恢复到面板打开前的控制栏焦点
+                if (playbackEndPanelController.isShowing()) {
+                    playbackEndPanelController.refocusReplay()
+                    true
+                } else {
+                    false
+                }
+            },
+            onCommentSplitscreenChanged = { active -> applyCommentSplitscreenChrome(active) }
         )
         resumeHintController = VideoPlayerResumeHintController(
             activity = this,
@@ -1132,14 +1221,18 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             it.addListener(playerListener)
             it.addAnalyticsListener(playerPerfListener)
         }
-        // 首帧看门狗到点时读实时位置：lambda 每次读当前字段，release 置 null 后安全返回 0（回退快照）
-        viewModel.livePlaybackPositionProvider = { player?.currentPosition ?: 0L }
+        // 首帧看门狗判因与 rebuffer 诊断读实时播放状态：lambda 每次读当前字段，player 释放后返回 null
+        viewModel.livePlaybackDiagProvider = { player?.let(::snapshotPlaybackDiag) }
         playerView.setPlayer(player)
+        attachPlaybackSession()
+        // CDN 预测性调度：TV 宿主同样接决策器（MuMu/电视端点播走本宿主，
+        // 只接 VideoPlayerFragment 会导致决策静默不跑）
+        startCdnAdaptiveScheduler()
         // 公益广告锁死模式：关闭控制器（不显示暂停/进度条/设置面板），隐藏各种按钮，强制不循环
         if (psasLocked) {
             playerView.setUseController(false)
             playerView.showSettingButton(false)
-            playerView.showHideNextPrevious(false)
+            playerView.showHideNextPrevious(false, false)
             playerView.showHideFfRe(false)
             playerView.showHideActionButton(false)
             playerView.showHideEpisodeButton(false)
@@ -1154,6 +1247,7 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         }
         playerView.setRenderEventListener(object : MyPlayerView.RenderEventListener {
             override fun onRenderedFirstFrame() {
+                videoFrameHeartbeat.start { player }
                 // 统计切后台回来后的黑屏时长（onStart 到首帧渲染）。
                 val recoverStart = surfaceRecoverStartMs
                 if (recoverStart > 0L) {
@@ -1240,7 +1334,7 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             }
         )
         playerView.showSettingButton(false)
-        playerView.showHideNextPrevious(false)
+        playerView.showHideNextPrevious(false, false)
         playerView.showHideFfRe(playerSettings.showRewindFastForward)
         playerView.showHideActionButton(false)
         playerView.showHideEpisodeButton(false)
@@ -1296,8 +1390,12 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             }
         })
         playerView.setOnVideoSettingChangeListener(object : OnVideoSettingChangeListener {
-            override fun onPrevious() { viewModel.playPrevious() }
-            override fun onNext() { viewModel.playNext() }
+            override fun onPrevious() {
+                sessionCoordinator.updateCurrentEpisode(viewModel.playPrevious())
+            }
+            override fun onNext() {
+                sessionCoordinator.updateCurrentEpisode(viewModel.playNext())
+            }
             override fun onClose() { finish() }
             override fun onChooseEpisode() { showChooseEpisodeDialog() }
             override fun onChapterClick() { showChapterDialog() }
@@ -1365,14 +1463,26 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                     isSettingShowing = playerView.isSettingViewShowing(),
                     hideSetting = { playerView.showHideSettingView(false) },
                     isEndPanelShowing = playbackEndPanelController.isShowing(),
-                    // 播完推荐页按返回直接退出：视频已结束，不再先关面板、也不走「再按一次退出」确认
-                    exitPlayerFromEndPanel = { finish() },
+                    // 播完推荐页按返回=收页回控制栏（issue#168）：ENDED 态常驻显示控制栏，
+                    // 焦点落播放/暂停键，可继续操作（如 UP 头像进主页）；宿主关掉了
+                    // controllerAutoShow，普通 showController 会超时自动收起，故用常驻版
+                    dismissEndPanel = {
+                        playbackEndPanelController.hide()
+                        playerView.showControllerIndefinitely()
+                    },
                     isAutoPlayPending = autoPlayController.hasPendingAction,
                     cancelAutoPlayAndShowEndPanel = {
-                        // 隐藏右下角倒计时卡=取消连播（触发 clearPendingContinuation），并展示推荐页
                         AppLog.i(TAG, "BACK branch: cancel autoplay + show end panel")
-                        hideNextPreview()
-                        playbackEndPanelController.show()
+                        if (player?.playbackState == Player.STATE_ENDED) {
+                            // 播完倒计时中取消：视频已停在结束画面，展示推荐页（原行为）
+                            hideNextPreview()
+                            playbackEndPanelController.show()
+                        } else {
+                            // 片尾提前倒计时中取消：视频还在播，只取消连播不弹面板；
+                            // 播完经 handlePlaybackEnded 落到结束面板，不再弹卡重数
+                            autoNextCancelledByUser = true
+                            hideNextPreview()
+                        }
                     },
                     // 部分可见（仅进度条/淡出动画中）时 BACK 也要先收控制层：
                     // 否则一旦进度条卡在部分可见态，BACK 会穿透成退出播放器
@@ -1381,7 +1491,10 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
                     hideController = { playerView.hideController() },
                     hidePanel = { hideContentPanel() },
                     exitPlayer = {
-                        if (System.currentTimeMillis() - exitTime <= exitInterval) {
+                        // 退出二次确认（设置默认开）：关闭后单次 BACK 直接退出
+                        if (!ExitDoubleConfirm.enabled(appSettings) ||
+                            System.currentTimeMillis() - exitTime <= exitInterval
+                        ) {
                             finish()
                         } else {
                             exitTime = System.currentTimeMillis()
@@ -1408,7 +1521,187 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             }
             return true
         }
+        // 自定义快捷键（issue#116）：绑定键在 Activity 层最先消费（DOWN/UP 判定短按/长按槽位）。
+        // 数字键等绑定候选键对本播放器本无用途，且设置面板/seek 会话内数字键亦无功能，前置消费无副作用。
+        if (shortcutKeyDispatcher.dispatch(event)) return true
         return super.dispatchKeyEvent(event)
+    }
+
+    private val shortcutKeyDispatcher = PlayerShortcutKeyDispatcher(
+        isTextInputActive = { hasTextInputFocus() },
+    ) { performShortcutAction(it) }
+
+    // ================= 自定义快捷键（issue#116）：动作执行 =================
+
+    private fun performShortcutAction(action: PlayerShortcutAction) {
+        when (action) {
+            PlayerShortcutAction.LIKE -> shortcutLikeToggle()
+            PlayerShortcutAction.COIN -> shortcutGiveCoin()
+            PlayerShortcutAction.TRIPLE -> shortcutTriple()
+            PlayerShortcutAction.DEFAULT_SPEED -> showShortcutSpeedDialog()
+            PlayerShortcutAction.SUBTITLE_MODE -> showShortcutSubtitleModeDialog()
+            PlayerShortcutAction.SPONSOR_TOGGLE -> toggleShortcutSwitch(
+                ShortcutSettingKeys.SPONSOR_BLOCK_ENABLED,
+                getString(R.string.sponsor_block),
+                current = playerSettings.sponsorBlockEnabled,
+            ) { enabled ->
+                viewModel.updateSponsorBlockEnabled(enabled)
+            }
+            PlayerShortcutAction.BOTTOM_PROGRESS -> toggleShortcutSwitch(
+                ShortcutSettingKeys.SHOW_BOTTOM_PROGRESS_BAR,
+                getString(R.string.show_bottom_progress_bar),
+                current = playerSettings.showBottomProgressBar,
+            ) { enabled ->
+                playerSettings = playerSettings.copy(showBottomProgressBar = enabled)
+                playerView.setPersistentBottomProgressEnabled(enabled)
+                renderBottomProgressBar()
+            }
+            PlayerShortcutAction.CHAPTER_BAR -> toggleShortcutSwitch(
+                ShortcutSettingKeys.SHOW_CHAPTER_BAR,
+                getString(R.string.show_chapter_bar),
+                current = playerSettings.showChapterBar,
+            ) { enabled ->
+                playerSettings = playerSettings.copy(showChapterBar = enabled)
+                // applyViewPoints 内部实时读落盘值重算段落并联动常驻条互斥
+                applyViewPoints(viewModel.viewPoints.value)
+            }
+            PlayerShortcutAction.ONLINE_WATCHING -> toggleShortcutSwitch(
+                ShortcutSettingKeys.SHOW_ONLINE_WATCHING,
+                getString(R.string.show_online_watching),
+                current = playerSettings.showOnlineWatching,
+            ) { enabled ->
+                playerSettings = playerSettings.copy(showOnlineWatching = enabled)
+                renderOnlineWatching()
+            }
+            PlayerShortcutAction.SUPER_CHAT -> {
+                // SC 醒目留言是直播页能力，点播宿主给出指引
+                AppToast.show(this, R.string.shortcut_super_chat_live_only)
+            }
+            PlayerShortcutAction.ALWAYS_CLOCK -> toggleShortcutSwitch(
+                ShortcutSettingKeys.SHOW_ALWAYS_ON_CLOCK,
+                getString(R.string.show_always_on_clock),
+                current = playerSettings.showAlwaysOnClock,
+            ) { enabled ->
+                playerSettings = playerSettings.copy(showAlwaysOnClock = enabled)
+                playerView.showAlwaysOnClock(enabled)
+            }
+            PlayerShortcutAction.DANMAKU -> {
+                val enabled = !playerView.isDanmakuEnabled()
+                playerView.setDanmakuEnabled(enabled)
+                AppToast.show(this, "${getString(R.string.dm_switch)}：${getString(if (enabled) R.string.on else R.string.off)}")
+            }
+            PlayerShortcutAction.COMMENT_PANEL -> showCommentPanel()
+            PlayerShortcutAction.SMART_SHIELD -> playerView.toggleDmSmartShield()
+            PlayerShortcutAction.MERGE_DUPLICATE -> playerView.toggleDmMergeDuplicate()
+            PlayerShortcutAction.DOUBLE_BACK_EXIT -> toggleShortcutSwitch(
+                ExitDoubleConfirm.KEY,
+                getString(R.string.exit_double_confirm),
+                current = ExitDoubleConfirm.enabled(appSettings),
+            ) { }
+        }
+    }
+
+    /** 开关型动作通用：落盘（中文"开/关"口径）+ 即时生效回调 + Toast 反馈。 */
+    private fun toggleShortcutSwitch(key: String, title: String, current: Boolean, apply: (Boolean) -> Unit) {
+        val newValue = !current
+        appSettings.putStringBlocking(key, if (newValue) "开" else "关")
+        apply(newValue)
+        AppToast.show(this, "$title：${getString(if (newValue) R.string.on else R.string.off)}")
+    }
+
+    /** 当前视频的 aid/bvid；视频信息未就绪时 Toast 提示并返回 null。 */
+    private fun shortcutVideoIds(): Pair<Long, String>? {
+        val view = latestVideoInfo?.view
+        val aid = view?.aid ?: 0L
+        val bvid = view?.bvid.orEmpty()
+        if (aid <= 0L && bvid.isBlank()) {
+            AppToast.show(this, R.string.player_video_info_not_loaded)
+            return null
+        }
+        return aid to bvid
+    }
+
+    private fun shortcutLikeToggle() {
+        val (aid, bvid) = shortcutVideoIds() ?: return
+        val safeBvid = bvid.takeIf { it.isNotBlank() }
+        lifecycleScope.launch {
+            runCatching { videoRepository.getArchiveRelation(aid, safeBvid) }
+                .onFailure {
+                    AppToast.show(this@PlayerActivity, it.message ?: getString(R.string.dialog_action_failed))
+                }
+                .onSuccess { relation ->
+                    val liked = relation.data?.like == true
+                    runCatching { videoRepository.like(aid, safeBvid, if (liked) 2 else 1) }
+                        .onSuccess {
+                            AppToast.show(
+                                this@PlayerActivity,
+                                getString(if (liked) R.string.like else R.string.liked_),
+                            )
+                        }
+                        .onFailure {
+                            AppToast.show(this@PlayerActivity, it.message ?: getString(R.string.dialog_action_failed))
+                        }
+                }
+        }
+    }
+
+    private fun shortcutGiveCoin() {
+        val (aid, bvid) = shortcutVideoIds() ?: return
+        val safeBvid = bvid.takeIf { it.isNotBlank() }
+        val multiply = appSettings.getCachedString("give_coin_number")?.toIntOrNull()?.coerceIn(1, 2) ?: 2
+        // 投币同时点赞（issue#140）：与详情页同款开关，走接口原生 select_like
+        val alsoLike = appSettings.getCachedString("coin_also_like") != "关"
+        lifecycleScope.launch {
+            runCatching { videoRepository.giveCoin(aid, safeBvid, multiply = multiply, selectLike = if (alsoLike) 1 else 0) }
+                .onSuccess { AppToast.show(this@PlayerActivity, R.string.give_coin_) }
+                .onFailure { AppToast.show(this@PlayerActivity, it.message ?: getString(R.string.dialog_action_failed)) }
+        }
+    }
+
+    private fun shortcutTriple() {
+        val (aid, bvid) = shortcutVideoIds() ?: return
+        val safeBvid = bvid.takeIf { it.isNotBlank() } ?: bvid
+        lifecycleScope.launch {
+            runCatching { videoRepository.tripleAction(aid, safeBvid) }
+                .onSuccess { AppToast.show(this@PlayerActivity, R.string.triple_action_success) }
+                .onFailure { AppToast.show(this@PlayerActivity, it.message ?: getString(R.string.dialog_action_failed)) }
+        }
+    }
+
+    /** 默认播放倍速：设置页同款档位弹窗，选中后写全局设置并即时作用于当前播放（红果起播也读同一全局键）。 */
+    private fun showShortcutSpeedDialog() {
+        val options = PlaybackSpeedPolicy.storedSpeedOptions()
+        val currentIndex = options.indexOf(playerSettings.defaultPlaybackSpeed.toString()).coerceAtLeast(0)
+        showShortcutChoiceDialog(this, getString(R.string.default_play_speed), options, currentIndex) { index ->
+            val speed = options.getOrNull(index)?.toFloatOrNull() ?: return@showShortcutChoiceDialog
+            appSettings.putStringBlocking(ShortcutSettingKeys.DEFAULT_PLAY_SPEED, speed.toString())
+            playerSettings = playerSettings.copy(defaultPlaybackSpeed = speed)
+            // 音乐区 1 倍速开关不拦快捷键即时应用：用户显式调整优先
+            playerView.setPlaySpeed(speed)
+            AppToast.show(this, "${getString(R.string.default_play_speed)}：${speed}x")
+        }
+    }
+
+    /** 字幕三态：设置页同款弹窗（关闭/开启/自动），选中后写全局设置并即时作用于当前视频。 */
+    private fun showShortcutSubtitleModeDialog() {
+        val storedOptions = arrayOf("关闭字幕", "开启字幕", "自动字幕")
+        val currentStored = when (playerSettings.subtitleDefaultMode) {
+            SubtitleDefaultMode.OFF -> storedOptions[0]
+            SubtitleDefaultMode.ON -> storedOptions[1]
+            SubtitleDefaultMode.AUTO -> storedOptions[2]
+        }
+        val displayOptions = storedOptions.map { localizedSettingLabel(it) }.toTypedArray()
+        showShortcutChoiceDialog(this, getString(R.string.show_subtitle_default), displayOptions, storedOptions.indexOf(currentStored)) { index ->
+            val stored = storedOptions.getOrElse(index) { storedOptions[2] }
+            appSettings.putStringBlocking(ShortcutSettingKeys.SUBTITLE_DEFAULT_MODE, stored)
+            val mode = when (stored) {
+                storedOptions[0] -> SubtitleDefaultMode.OFF
+                storedOptions[1] -> SubtitleDefaultMode.ON
+                else -> SubtitleDefaultMode.AUTO
+            }
+            viewModel.applySubtitleModeNow(mode)
+            AppToast.show(this, "${getString(R.string.show_subtitle_default)}：${localizedSettingLabel(stored)}")
+        }
     }
 
     private var preloadHeaderRefreshPosted = false
@@ -1566,6 +1859,7 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         lifecycleScope.launch {
             viewModel.videoInfo.collect { info ->
                 latestVideoInfo = info
+                maybeShowChargeExclusiveHint(info)
                 sessionCoordinator.updateVideoInfo(info)
                 douyinCoordinator.resetIfNeeded()
                 douyinCoordinator.ensureQueueStarted()
@@ -1739,7 +2033,10 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
 
         lifecycleScope.launch {
             viewModel.videoSnapshot.collect { snapshot ->
-                snapshot?.let { playerView.setSeekPreviewSnapshot(it) }
+                // null 也要透传：切视频时 ViewModel 先清空快照，跳过会让缩略图浮窗
+                // 残留上一个视频的雪碧图数据，首次快进秒出旧画面（新快照要等首帧后
+                // 2.5s 延迟+网络才就位）。与 VideoPlayerFragment 的收集保持一致。
+                playerView.setSeekPreviewSnapshot(snapshot)
             }
         }
 
@@ -1796,6 +2093,8 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
 
     override fun onStart() {
         super.onStart()
+        // 回到前台：撤掉后台播放前台服务，避免通知常驻（MediaSession 仍由协调器持有）
+        PlaybackService.stop(this)
         val t0 = SystemClock.elapsedRealtime()
         val stateBefore = player?.playbackState
         // 重新绑定 video surface：setVideoSurfaceView 会让 video renderer 在下次 doSomeWork
@@ -1862,8 +2161,16 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         viewModel.reportPlaybackHeartbeat(force = true)
         viewModel.savePlayerSnapshot()
         resumePlaybackWhenStarted = snapshotPlayWhenReady
-        player?.pause()
-        player?.playWhenReady = false
+        if (snapshotPlayWhenReady &&
+            PlaybackSessionCoordinator.startBackgroundIfAttached(this, player)
+        ) {
+            // 后台播放：保持 playWhenReady 与音频输出，只释放视频 surface/弹幕；
+            // 起前台服务防止进程在后台被回收。回前台时 onStart 的 resume 逻辑不应再 seek。
+            resumePlaybackWhenStarted = false
+        } else {
+            player?.pause()
+            player?.playWhenReady = false
+        }
         playerView.stopDanmaku()
         stopProgressUpdates()
         // 提前释放视频解码器，避免后台持有硬件解码器资源。
@@ -1882,7 +2189,8 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
 
     override fun onDestroy() {
         NvaCastController.get()?.detachBridge(castBridge)
-        uninstallMainThreadJankMonitor()
+        MainThreadJankMonitor.detach(jankMonitorToken)
+        jankMonitorToken = null
         uninstallFrameStageProbe()
         uiCoordinator.removeListener(coordinatorStateListener)
         playerView.removeCallbacks(resumePlaybackRunnable)
@@ -1890,10 +2198,20 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         stopTeenModeTicker()
         resumeHintController.release()
         player?.removeListener(playerListener)
+        // 播放器是跨会话复用的池化实例：不移除的话，本 Activity 的监听器会一直挂在上面，
+        // 既让每个事件重复回调 N 次，也让已销毁的 Activity 被播放器持有而无法回收
+        //（峰米日志实锤：第 5 次进播放页时每条 PlaybackPerf 打 5 遍、其中 4 遍来自已销毁的旧实例）。
+        player?.removeAnalyticsListener(playerPerfListener)
+        videoFrameHeartbeat.stop()
+        cdnAdaptiveSchedulerHost?.stop()
+        cdnAdaptiveSchedulerHost = null
         playerView.destroy()
         playerView.stopDanmaku()
         // player 归还共享池前恢复空降静音的原音量，避免静音态串到下一个会话
         restoreSponsorMuteVolumeIfNeeded()
+        // 先解绑媒体会话再归还池化 player，避免 session 攥住已 stop/复用的实例
+        PlaybackService.stop(this)
+        PlaybackSessionCoordinator.detach(player)
         PlayerInstancePool.softDetach(player)
         lastKeepScreenOnState = false
         ViewUtils.keepScreenOn(this, false)
@@ -1904,63 +2222,6 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
     }
 
     // --- Helper methods (delegated from Fragment logic) ---
-
-    /**
-     * 主线程慢消息诊断（AppLog 开启时安装）：单条消息 dispatch 超过 10ms 即打点，
-     * 用于把 UI 掉帧归因到具体消息（Choreographer doFrame / 进度刷新 / 其他回调）。
-     * 每条附带 heap=used/totalMB 与 gc!Δused（used 骤降标记），用于把 doFrame 超时
-     * 与 GC 事件对齐。Printer 每条消息由框架拼一次字符串，仅在诊断期安装，onDestroy 卸载。
-     */
-    private var mainThreadJankPrinter: Printer? = null
-    private var jankMsgStartNs = 0L
-    private var jankMsgText: String = ""
-    private var lastJankLogAtMs = 0L
-
-    // GC 归因探针：记录上一条 jank 采样时的堆 used，骤降 ≥4MB 即两次采样之间
-    // 发生过 GC（消息内分配触发时暂停直接计入 cost）。doFrame 超时但弹幕绘制
-    // 本身 <1ms 的场景（堆顶满锯齿），靠它与 GC 事件毫秒级对齐归因。
-    private var jankLastUsedBytes = 0L
-
-    private fun installMainThreadJankMonitor() {
-        if (!AppLog.isEnabled) return
-        if (mainThreadJankPrinter != null) return
-        val printer = Printer { text ->
-            if (text.startsWith(">")) {
-                jankMsgStartNs = System.nanoTime()
-                jankMsgText = text
-            } else if (jankMsgStartNs != 0L) {
-                val costMs = (System.nanoTime() - jankMsgStartNs) / 1_000_000L
-                jankMsgStartNs = 0L
-                if (costMs >= 10L) {
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastJankLogAtMs >= 200L) {
-                        lastJankLogAtMs = now
-                        val rt = Runtime.getRuntime()
-                        val usedBytes = rt.totalMemory() - rt.freeMemory()
-                        val gcLabel =
-                            if (jankLastUsedBytes > 0L && usedBytes < jankLastUsedBytes - 4L * 1024L * 1024L) {
-                                " gc!Δused=-${(jankLastUsedBytes - usedBytes) / (1024L * 1024L)}MB"
-                            } else {
-                                ""
-                            }
-                        jankLastUsedBytes = usedBytes
-                        AppLog.w(
-                            "MainThreadJank",
-                            "main msg cost=${costMs}ms heap=${usedBytes / (1024L * 1024L)}/${rt.totalMemory() / (1024L * 1024L)}MB$gcLabel ${jankMsgText.take(140)}",
-                        )
-                    }
-                }
-            }
-        }
-        Looper.getMainLooper().setMessageLogging(printer)
-        mainThreadJankPrinter = printer
-    }
-
-    private fun uninstallMainThreadJankMonitor() {
-        val printer = mainThreadJankPrinter ?: return
-        mainThreadJankPrinter = null
-        Looper.getMainLooper().setMessageLogging(null)
-    }
 
     // ==================== 帧分段探针 ====================
     // 已知病症：doFrame 常态 10~40ms 但弹幕 onDraw 仅 0.2ms，慢帧的工作量在现有
@@ -2198,11 +2459,11 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
     private fun updateEpisodeNavigationVisibility() {
         val episodes = sessionCoordinator.getEpisodes()
         val showNavigation = playerSettings.showNextPrevious && episodes.size > 1
-        playerView.showHideNextPrevious(showNavigation)
-        playerView.setEpisodeNavigationEnabled(
-            previousEnabled = showNavigation && viewModel.hasPreviousEpisode(),
-            nextEnabled = showNavigation && viewModel.hasNextEpisode()
-        )
+        // 显隐拆开：已是第一集/最后一集时对应按钮直接隐藏，不灰置占位（issue#128 第4条）
+        val hasPrevious = showNavigation && viewModel.hasPreviousEpisode()
+        val hasNext = showNavigation && viewModel.hasNextEpisode()
+        playerView.showHideNextPrevious(hasPrevious, hasNext)
+        playerView.setEpisodeNavigationEnabled(hasPrevious, hasNext)
     }
 
     private fun renderPlayerHeader() {
@@ -2243,7 +2504,9 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             else -> R.dimen.px60
         }
         (textSubtitle.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-            val targetMargin = resources.getDimensionPixelSize(subtitleBottomMarginRes)
+            // 评论面板分屏（issue#150）时叠加视频小窗下方黑区高度，字幕贴小窗底
+            val targetMargin = resources.getDimensionPixelSize(subtitleBottomMarginRes) +
+                commentSplitscreenBottomInset
             if (params.bottomMargin != targetMargin) {
                 params.bottomMargin = targetMargin
                 textSubtitle.layoutParams = params
@@ -2251,6 +2514,99 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         }
         renderBottomProgressBar()
         renderOnlineWatching()
+    }
+
+    /** 评论面板分屏时视频小窗下方的黑区高度，叠加在字幕让位高度上（0=未分屏）。 */
+    private var commentSplitscreenBottomInset = 0
+
+    /** 字幕进分屏前的原布局值备忘（width, layoutGravity, textGravity），退出还原；null=未进分屏。 */
+    private var subtitleSplitscreenSaved: Triple<Int, Int, Int>? = null
+
+    /** 字幕进分屏前的原字号（px），退出还原。 */
+    private var subtitleSavedTextSizePx: Float = 0f
+
+    /**
+     * 评论面板分屏（issue#150）开启时，把 Activity 根层不随播放器缩小的兄弟浮层
+     * 钳到视频小窗或还原（幂等，可重复调用）：
+     * - 字幕：限宽到小窗（超长字幕在小窗内换行，不再横贯屏幕）、文本水平居中、
+     *   整体按小窗/全屏比例 view 缩放（锚点=中心/底，字号视觉随画面等比）；
+     *   纵向让位由 [renderControllerChrome] 统一叠加 [commentSplitscreenBottomInset]
+     *   贴小窗底（控制栏状态变化重渲时不丢增量）。
+     * - 空降细进度条/章节分段条：钳宽到小窗（保留功能，只是变短），退出恢复全宽。
+     * 「N人正在看」显示时机=控制栏完全收起，面板期间控制栏常显本就不可见；下一集
+     * 卡片被评论面板（独立窗口）覆盖，均无需处理。
+     */
+    private fun applyCommentSplitscreenChrome(active: Boolean) {
+        if (active) {
+            val fullW = binding.root.width
+            val fullH = binding.root.height
+            val frame = Rect()
+            if (fullW <= 0 || fullH <= 0 || !playerView.commentSplitscreenVideoFrame(frame)) return
+            commentSplitscreenBottomInset = fullH - frame.bottom
+            applySubtitleSplitscreenTransform(frame, fullW)
+            clampBarsToSplitscreen(frame.width())
+        } else {
+            // 退出还原不能读 frame：dismiss 链里 exitCommentSplitscreen 已先把 active
+            // 置回 false、布局恢复全屏，此时 commentSplitscreenVideoFrame 恒为 false
+            commentSplitscreenBottomInset = 0
+            applySubtitleSplitscreenTransform(null, 0)
+            clampBarsToSplitscreen(0)
+        }
+        renderControllerChrome()
+    }
+
+    /**
+     * 字幕的分屏变换/还原。[frame]=null 表示退出。只缩字号不缩视图：字幕框保持
+     * 小窗满宽（左右贴边，用户反馈 2026-11-27），文本在满宽内居中换行；view scale
+     * 方案会把字幕框也缩成小窗的 60% 宽（两侧大片留白），故弃用。textSize 走
+     * COMPLEX_UNIT_PX（字幕已 ScaledTextView.exempt，px 值即真实渲染值）。
+     */
+    private fun applySubtitleSplitscreenTransform(frame: Rect?, fullW: Int) {
+        val subtitle = binding.textSubtitle
+        val lp = subtitle.layoutParams as? FrameLayout.LayoutParams
+        if (lp == null) {
+            subtitleSplitscreenSaved = null
+            return
+        }
+        if (frame != null) {
+            if (subtitleSplitscreenSaved == null) {
+                subtitleSplitscreenSaved = Triple(lp.width, lp.gravity, subtitle.gravity)
+                subtitleSavedTextSizePx = subtitle.textSize
+            }
+            lp.width = frame.width()
+            lp.gravity = Gravity.BOTTOM or Gravity.START
+            subtitle.layoutParams = lp
+            subtitle.gravity = Gravity.CENTER_HORIZONTAL
+            subtitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, subtitleSavedTextSizePx * frame.width() / fullW)
+        } else {
+            val saved = subtitleSplitscreenSaved
+            subtitleSplitscreenSaved = null
+            if (subtitleSavedTextSizePx > 0f) {
+                subtitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, subtitleSavedTextSizePx)
+            }
+            subtitleSavedTextSizePx = 0f
+            if (saved != null) {
+                lp.width = saved.first
+                lp.gravity = saved.second
+                subtitle.layoutParams = lp
+                subtitle.gravity = saved.third
+            }
+        }
+    }
+
+    /** 细进度条/章节条钳宽到小窗（width<=0=恢复全宽原语义），两者互斥显示，一起处理无副作用。 */
+    private fun clampBarsToSplitscreen(widthPx: Int) {
+        listOf(binding.bottomProgressBar, binding.chapterSegmentBar).forEach { bar ->
+            val lp = bar.layoutParams as? FrameLayout.LayoutParams ?: return@forEach
+            if (widthPx > 0) {
+                lp.width = widthPx
+                lp.gravity = Gravity.BOTTOM or Gravity.START
+            } else {
+                lp.width = FrameLayout.LayoutParams.MATCH_PARENT
+                lp.gravity = Gravity.BOTTOM
+            }
+            bar.layoutParams = lp
+        }
     }
 
     /**
@@ -2346,8 +2702,23 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         )
     }
 
-    private fun resumePlaybackIfNeeded() {
+    /** 把当前播放器挂进媒体会话（后台播放/媒体通知用）。幂等：player 未变只刷新标题。 */
+    private fun attachPlaybackSession() {
         val currentPlayer = player ?: return
+        val view = latestVideoInfo?.view
+        PlaybackSessionCoordinator.attach(
+            context = this,
+            player = currentPlayer,
+            info = PlaybackSessionInfo(
+                title = view?.title ?: getString(R.string.app_name),
+                artist = view?.owner?.name.orEmpty(),
+                isLive = false
+            ),
+            activityIntent = intent
+        )
+    }
+
+    private fun resumePlaybackIfNeeded() {        val currentPlayer = player ?: return
         if (!resumePlaybackWhenStarted) {
             return
         }
@@ -2362,7 +2733,13 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
     }
 
     private fun restartProgressUpdates() { progressCoordinator.restart() }
-    private fun stopProgressUpdates() { progressCoordinator.stop(); autoPlayController.cancelPendingAction() }
+    private fun stopProgressUpdates() {
+        progressCoordinator.stop()
+        autoPlayController.cancelPendingAction()
+        // 后台/销毁：片尾提前连播的一次性闸门与用户取消标志随会话作废（回前台重进窗口会重新弹卡）
+        autoNextPrequeueChecked = false
+        autoNextCancelledByUser = false
+    }
 
     private fun recoverFromPlaybackStall(positionMs: Long, stalledMs: Long) {
         val currentPlayer = player ?: return
@@ -2375,7 +2752,90 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         }
     }
 
+    /**
+     * 网络性卡顿（issue#114 判据命中：高频短 rebuffer 循环 / 长 BUFFERING 无恢复）。
+     * TV 宿主只提示不换线：吞吐普遍低于码率（全线路皆慢）时换线无收益，重建反而
+     * 白闪一次加载圈；对症解法是降画质，是否降交用户决定。Fragment 宿主仍是换线版
+     * （[VideoPlayerFragment.recoverFromNetworkStall]），两条路各自独立不共享。
+     */
+    private fun onNetworkStallDetected(positionMs: Long, stalledMs: Long) {
+        AppLog.w(
+            TAG,
+            "network stall detected: position=$positionMs, stalledMs=$stalledMs, action=hint_only"
+        )
+        toast(getString(R.string.player_network_stall_hint))
+    }
+
+    /**
+     * 片尾提前连播（对齐 B 站官方体验）：剩余时长（按倍速折算成墙钟）进入倒计时窗口时
+     * 提前弹右下角连播卡并开始倒计时，数完正好衔接切集，省掉播完后的整段黑等。
+     *
+     * 与 ENDED 分发同源：只有能产出 PlayIntent 的模式才提前弹（播放队列构建会消费
+     * 队列、取消后无法回退，保持播完再弹）；提前弹卡后 ENDED 重新分发由
+     * [VideoPlayerAutoPlayController.queueNextSession] 的同目标幂等兜住。
+     */
+    private fun maybePrequeueAutoNext(positionMs: Long, durationMs: Long) {
+        if (durationMs <= 0L) return
+        // 连播提醒卡关闭（issue#149）：不提前弹卡不倒计时，播完由 [handlePlaybackEnded] 直接切集
+        if (!playerSettings.autoNextReminder) return
+        val remainingMs = durationMs - positionMs
+        if (remainingMs <= 0L) return
+        val speed = player?.playbackParameters?.speed ?: 1f
+        val leadMs = (VideoPlayerAutoPlayController.AUTO_PLAY_COUNTDOWN_MS * speed).toLong()
+        if (remainingMs > leadMs + AUTO_NEXT_PREQUEUE_TOLERANCE_MS) {
+            // 出窗（切到新视频开头/seek 回退/倍速调大）：重置一次性闸门；
+            // 提前弹的卡作废——否则数完的倒计时会挂到几分钟后的 ENDED 才触发。
+            autoNextPrequeueChecked = false
+            autoNextCancelledByUser = false
+            if (autoPlayController.hasPendingAction) {
+                AppLog.i(TAG, "auto next prequeue cancelled: remaining=${remainingMs}ms lead=${leadMs}ms")
+                autoPlayController.cancelPendingAction()
+            }
+            return
+        }
+        if (autoNextPrequeueChecked || autoPlayController.hasPendingAction) return
+        val currentPlayer = player ?: return
+        // 缓冲/暂停中媒体钟不走，此时弹卡会让倒计时超前视频；等恢复播放后的下一轮再触发，
+        // 误差方向固定为「视频先 ENDED 等倒计时数完」，数完即切不截尾。
+        if (!currentPlayer.isPlaying) return
+        if (psasLocked || viewModel.isPreviewPlayback) return
+        val mode = playerSettings.afterPlayMode
+        if (mode != AfterPlayMode.NEXT_EPISODE && mode != AfterPlayMode.RECOMMEND) return
+        autoNextPrequeueChecked = true
+        val plan = sessionCoordinator.buildContinuationPlan(
+            afterPlayMode = mode,
+            exitPlayerWhenPlaybackFinished = playerSettings.exitPlayerWhenPlaybackFinished,
+            hasNextEpisode = viewModel.hasNextEpisode(),
+            nextEpisode = viewModel.getNextEpisode()
+        )
+        val intent = (plan as? PlayerSessionCoordinator.ContinuationPlan.PlayIntent)?.intent ?: return
+        val session = viewModel.prepareContinuation(intent) ?: return
+        AppLog.i(
+            TAG,
+            "auto next prequeued: remaining=${remainingMs}ms lead=${leadMs}ms mode=${intent.mode} next=${intent.title}"
+        )
+        // 手动 seek 拖进窗口时剩余已不足倒计时总长：按实际剩余(墙钟)缩短倒计时，
+        // 保证任何进入方式下都「数完正好接上」，而不是数完后再黑等一段。
+        val countdownMs = minOf(
+            VideoPlayerAutoPlayController.AUTO_PLAY_COUNTDOWN_MS,
+            (remainingMs / speed).toLong()
+        )
+        autoPlayController.queueNextSession(intent.title, intent.coverUrl, session.id, delayMs = countdownMs)
+    }
+
     private fun handlePlaybackEnded() {
+        // 片尾提前倒计时已数完挂起：ENDED 一到立即切集（数完即衔接，无黑等）
+        if (autoPlayController.consumeEndedPending()) {
+            return
+        }
+        val cancelledByUser = autoNextCancelledByUser
+        autoNextCancelledByUser = false
+        if (cancelledByUser) {
+            // 用户已在片尾提前倒计时中取消连播：播完仍落推荐页（issue#168 修订后保留的
+            // 唯一自动弹页路径）——取消=想留在片尾挑内容，静默退出（开关开）违背初衷
+            playbackEndPanelController.show()
+            return
+        }
         val plan = sessionCoordinator.buildContinuationPlan(
             afterPlayMode = playerSettings.afterPlayMode,
             exitPlayerWhenPlaybackFinished = playerSettings.exitPlayerWhenPlaybackFinished,
@@ -2386,9 +2846,23 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
             plan = plan,
             mode = playerSettings.afterPlayMode,
             locked = psasLocked,
+            endPanelShowing = playbackEndPanelController.isShowing(),
             play = { intent ->
-                val session = viewModel.prepareContinuation(intent)
-                if (session != null) autoPlayController.queueNextSession(intent.title, intent.coverUrl, session.id)
+                // 片尾已提前排队同一目标：复用既有 session 续接倒计时（id 幂等），
+                // 否则新 UUID 会让 controller 判定目标变化而清零重数。
+                val session = viewModel.findReusableContinuationSession(intent.mode, intent.target)
+                    ?: viewModel.prepareContinuation(intent)
+                if (session != null) {
+                    if (playerSettings.autoNextReminder) {
+                        autoPlayController.queueNextSession(intent.title, intent.coverUrl, session.id)
+                    } else {
+                        // 提醒卡关闭：不弹卡不倒计时，播完直接切集；
+                        // 登记与公益锁守卫与控制器执行路径（onExecutePendingSession）同款
+                        if (!psasLocked) {
+                            viewModel.playContinuation(session.id)?.let(sessionCoordinator::updateCurrentVideo)
+                        }
+                    }
+                }
             },
             showRecommendations = { playbackEndPanelController.show() },
             exit = { finish() },
@@ -2422,6 +2896,22 @@ class PlayerActivity : BaseActivity<FragmentVideoPlayerBinding>() {
         if (cid == previewHintShownCid) return
         previewHintShownCid = cid
         AppToast.show(applicationContext,R.string.activity_preview_start_hint,Toast.LENGTH_LONG)
+    }
+
+    /** 充电专属提示已弹过的 bvid，避免 _videoInfo 重发（fallback 重建/重进同视频）重复 Toast。 */
+    private var chargeHintShownBvid: String? = null
+
+    /**
+     * 详情数据到位：充电专属且未解锁时提示一次（issue#152）。解锁（is_upower_play=true）
+     * 不提示直接完整播放；推荐/历史接口不下发充电字段，详情接口是唯一可靠数据源。
+     */
+    private fun maybeShowChargeExclusiveHint(info: VideoDetailModel?) {
+        val view = info?.view ?: return
+        if (!view.isUpowerExclusive || view.isUpowerPlay) return
+        val bvid = view.bvid
+        if (bvid.isBlank() || bvid == chargeHintShownBvid) return
+        chargeHintShownBvid = bvid
+        AppToast.show(applicationContext, R.string.player_charge_exclusive_hint, Toast.LENGTH_LONG)
     }
 
     private fun hideContentPanel() {

@@ -65,7 +65,8 @@ class SeriesRepository(
                     // 接在最新正片后面（看剧进度也经常停在这集），episodes 只留它；
                     // 已完结的历史预告仍走下面的预告分区，不混进正片行。
                     episodes = EpisodeListMerge.mergeOngoingNextPreview(
-                        mainEpisodes = sectionResult?.mainSection?.episodes.orEmpty(),
+                        mainEpisodes = sectionResult?.mainSection?.episodes.orEmpty()
+                            .enrichDurationFrom(detail.episodes.orEmpty()),
                         seasonEpisodes = detail.episodes.orEmpty(),
                         isFinished = detail.publish?.isFinish == 1
                     ),
@@ -140,6 +141,24 @@ class SeriesRepository(
             )
         }
         return section.copy(episodes = enrichedEpisodes)
+    }
+
+    /**
+     * 独立 section 接口（pgc/web/season/section）的正片条目不下发 duration（ep_id
+     * 同理，见 [enrichSectionsFromEpPage]），一体接口 episodes 每集有 duration（毫秒）——
+     * 按集 id 交叉回填，供详情页「上次观看」拼「当前/总时长」（issue#145，上游吸收）。
+     */
+    private fun List<com.myblbl.model.episode.EpisodeModel>.enrichDurationFrom(
+        seasonEpisodes: List<com.myblbl.model.episode.EpisodeModel>
+    ): List<com.myblbl.model.episode.EpisodeModel> {
+        if (isEmpty() || seasonEpisodes.isEmpty()) return this
+        val durationById = seasonEpisodes.filter { it.duration > 0L }
+            .associate { it.id to it.duration }
+        if (durationById.isEmpty()) return this
+        return map { episode ->
+            if (episode.duration > 0L) episode
+            else durationById[episode.id]?.let { episode.copy(duration = it) } ?: episode
+        }
     }
 
     suspend fun checkUserFollowStatus(seasonId: Long, epId: Long = 0): Result<CheckUserSeriesResult> {

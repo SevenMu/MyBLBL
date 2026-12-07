@@ -1,5 +1,5 @@
 
-/* ============================ 段级状态机（MyTVB 接入层） ============================
+/* ============================ 段级状态机（MyBLBL 接入层） ============================
  * 参考 nTv HlsProxyServer.decryptYangshipinTransportStream / decryptPesNals 的 Java
  * 实现下沉到 C：每个 TS 段整体重启 wasm runtime；段内每个受控 NAL 前推进会话
  * （服务器校准时钟 + UpdatePlayer）；SPS(type7) 探测加密位并仅推进状态（输出丢弃）；
@@ -560,7 +560,7 @@ static void cmg_decrypt_live_segment_locked(uint8_t* ts, int ts_length) {
  * 播放页 href。已初始化的 runtime 立即作废（tag 变更后旧状态不可复用）。
  */
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureSession(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_configureSession(
     JNIEnv* env, jclass clazz, jstring player_tag, jlong clock_offset_ms,
     jstring location_href) {
   const char* tag_chars = NULL;
@@ -600,7 +600,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureSession(
 
 /* 切台/退出：整体复位（含 forced 配置）。 */
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass clazz) {
   (void) env;
   (void) clazz;
   pthread_mutex_lock(&g_lock);
@@ -626,7 +626,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass
 /* 段级入口：每段先整体重启 runtime，再走有状态 NAL 机。原地改写；
  * 返回 JNI_FALSE 仅当会话未配置。无视频 PID 的段透传。 */
 JNIEXPORT jboolean JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decryptLiveSegment(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_decryptLiveSegment(
     JNIEnv* env, jclass clazz, jbyteArray transport_stream) {
   jsize length;
   jbyte* bytes;

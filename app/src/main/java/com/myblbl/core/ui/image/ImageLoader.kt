@@ -151,12 +151,14 @@ object ImageLoader {
         imageView: ImageView,
         url: String?,
         placeholder: Drawable?,
-        error: Drawable?
+        error: Drawable?,
+        trimTransparent: Boolean = false
     ) {
         val optimizedUrl = buildOptimizedCommonImageUrl(url)
         val normalizedUrl = normalizeUrl(url)
         loadIntoDrawable(imageView, optimizedUrl, placeholder, error,
-            fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null
+            fallbackUrl = if (optimizedUrl != normalizedUrl) normalizedUrl else null,
+            trimTransparent = trimTransparent
         )
     }
 
@@ -627,7 +629,7 @@ object ImageLoader {
         transformCacheKey(url, circleCrop)?.let { key ->
             val transformedCached = cache.get(key)
             if (transformedCached != null) {
-                AppLog.i(TAG, "cover transform memory hit url=${url.takeLast(50)}")
+                AppLog.i(TAG) { "cover transform memory hit url=${url.takeLast(50)}" }
                 imageView.setImageBitmap(transformedCached)
                 onSuccess?.invoke(transformedCached)
                 return
@@ -637,7 +639,7 @@ object ImageLoader {
         // 内存缓存命中
         val cached = cache.get(url)
         if (cached != null) {
-            AppLog.i(TAG, "cover memory hit url=${url.takeLast(50)}")
+            AppLog.i(TAG) { "cover memory hit url=${url.takeLast(50)}" }
             imageView.setImageBitmap(applyTransform(url, cached, circleCrop))
             onSuccess?.invoke(cached)
             return
@@ -708,7 +710,7 @@ object ImageLoader {
                         }
                         imageView.setImageDrawable(gifDrawable)
                     }
-                    AppLog.i(TAG, "gif loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms await=${awaitMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms priority=${data.priority} diskCache=${data.diskCacheHit} bytes=${bytes.size} url=${url.takeLast(50)}")
+                    AppLog.i(TAG) { "gif loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms await=${awaitMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms priority=${data.priority} diskCache=${data.diskCacheHit} bytes=${bytes.size} url=${url.takeLast(50)}" }
                 } else {
                     val bmp = data.bitmap
                     val decodeMs = data.decodeMs
@@ -720,10 +722,10 @@ object ImageLoader {
                             imageView.setImageBitmap(applyTransform(url, bmp, circleCrop))
                             applyMs = SystemClock.elapsedRealtime() - applyStartMs
                         }
-                        AppLog.i(TAG, "cover loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms await=${awaitMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms apply=${applyMs}ms priority=${data.priority} shared=${request.reused} diskCache=${data.diskCacheHit} bytes=${bytes.size} url=${url.takeLast(50)}")
+                        AppLog.i(TAG) { "cover loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms await=${awaitMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms apply=${applyMs}ms priority=${data.priority} shared=${request.reused} diskCache=${data.diskCacheHit} bytes=${bytes.size} url=${url.takeLast(50)}" }
                         onSuccess?.invoke(bmp)
                     } else {
-                        AppLog.w(TAG, "cover decode null: elapsed=${SystemClock.elapsedRealtime() - startMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms priority=${data.priority} diskCache=${data.diskCacheHit} url=${url.takeLast(50)}")
+                        AppLog.w(TAG) { "cover decode null: elapsed=${SystemClock.elapsedRealtime() - startMs}ms queue=${data.queueMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms priority=${data.priority} diskCache=${data.diskCacheHit} url=${url.takeLast(50)}" }
                         handleLoadError(imageView, url, errorRes, fallbackUrl, circleCrop, cornerRadius, priority, onSuccess, onError)
                     }
                 }
@@ -828,10 +830,9 @@ object ImageLoader {
                         applyMs = SystemClock.elapsedRealtime() - applyStartMs
                         applied = true
                     }
-                    AppLog.i(
-                        TAG,
+                    AppLog.i(TAG) {
                         "fast cover loaded: elapsed=${SystemClock.elapsedRealtime() - startMs}ms fetch=${fetchMs}ms decode=${decodeMs}ms apply=${applyMs}ms source=$source slot=$slot bytes=${bytes.size} url=${url.takeLast(50)}"
-                    )
+                    }
                     if (applied) {
                         onSuccess?.invoke(bmp)
                         recordFastCoverLoaded(source, slot, targetCount, cacheHit = false)
@@ -853,7 +854,7 @@ object ImageLoader {
                     if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                         if (errorRes != 0) imageView.setImageResource(errorRes)
                     }
-                    AppLog.w(TAG, "fast cover decode null: elapsed=${SystemClock.elapsedRealtime() - startMs}ms source=$source slot=$slot url=${url.takeLast(50)}")
+                    AppLog.w(TAG) { "fast cover decode null: elapsed=${SystemClock.elapsedRealtime() - startMs}ms source=$source slot=$slot url=${url.takeLast(50)}" }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) {
@@ -889,7 +890,8 @@ object ImageLoader {
         placeholderDrawable: Drawable?,
         errorDrawable: Drawable?,
         fallbackUrl: String? = null,
-        priority: Priority = Priority.NORMAL
+        priority: Priority = Priority.NORMAL,
+        trimTransparent: Boolean = false
     ) {
         val ctx = imageView.context
         if (ctx is Activity && ctx.isDestroyed) return
@@ -924,7 +926,7 @@ object ImageLoader {
 
         if (!imageView.isAttachedToWindow) {
             deferLoadUntilAttached(imageView, url) {
-                loadIntoDrawable(imageView, url, placeholderDrawable, errorDrawable, fallbackUrl, priority)
+                loadIntoDrawable(imageView, url, placeholderDrawable, errorDrawable, fallbackUrl, priority, trimTransparent)
             }
             return
         }
@@ -941,14 +943,16 @@ object ImageLoader {
                         imageView.setImageDrawable(gifDrawable)
                     }
                 } else {
-                    val bmp = data.bitmap
+                    val bmp = withContext(imageIoDispatcher) {
+                        if (trimTransparent) data.bitmap?.trimTransparentPadding() else data.bitmap
+                    }
                     if (bmp != null) {
                         cache.put(url, bmp)
                         if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                             imageView.setImageBitmap(bmp)
                         }
                     } else if (fallbackUrl != null) {
-                        loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority)
+                        loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent)
                     } else {
                         if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                             imageView.setImageDrawable(errorDrawable)
@@ -961,13 +965,47 @@ object ImageLoader {
                 }
                 AppLog.w(TAG, "load failed url=${url.takeLast(50)}", t)
                 if (fallbackUrl != null) {
-                    loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority)
+                    loadIntoDrawable(imageView, fallbackUrl, placeholderDrawable, errorDrawable, priority = priority, trimTransparent = trimTransparent)
                 } else if ((imageView.getTag(R.id.tag_image_loader_url) as? String) == url) {
                     imageView.setImageDrawable(errorDrawable)
                 }
             }
         }
         inFlight[imageView] = job
+    }
+
+    /**
+     * 裁掉四周的纯透明边。台标源图（logos 仓库）画布比例/留白不一：固定 2:1 容器
+     * fitCenter 下，留白大的省台标显小、字形小到看不清；裁边后字形满幅显示，
+     * 本就满幅的央视标（180x90 顶格）是 no-op。全透明时返回原图；
+     * RGB_565 等无有效 alpha 的图整图命中 → 满幅 → no-op。
+     */
+    private fun Bitmap.trimTransparentPadding(): Bitmap {
+        val w = width
+        val h = height
+        if (w <= 2 || h <= 2) return this
+        val pixels = IntArray(w * h)
+        getPixels(pixels, 0, w, 0, 0, w, h)
+        var left = w
+        var top = h
+        var right = -1
+        var bottom = -1
+        // 阈值 8：忽略抗锯齿/淡阴影级别的近透明噪点
+        val alphaThreshold = 8
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if ((pixels[row + x] ushr 24) > alphaThreshold) {
+                    if (x < left) left = x
+                    if (x > right) right = x
+                    if (y < top) top = y
+                    if (y > bottom) bottom = y
+                }
+            }
+        }
+        if (right < left || bottom < top) return this
+        if (left == 0 && top == 0 && right == w - 1 && bottom == h - 1) return this
+        return Bitmap.createBitmap(this, left, top, right - left + 1, bottom - top + 1)
     }
 
     private fun handleLoadError(
@@ -1524,7 +1562,11 @@ object ImageLoader {
 
     private fun isCacheableImageUrl(url: String): Boolean {
         return isBilibiliImageUrl(url) ||
-            url.contains("cctvpic.com", ignoreCase = true)
+            url.contains("cctvpic.com", ignoreCase = true) ||
+            // CCTV 台标源：ghfast/jsdelivr 仅透传上游 max-age=300（5 分钟），
+            // 不强制写长缓存则每次开 App 缓存皆过期回源重下
+            url.contains("ghfast.top", ignoreCase = true) ||
+            url.contains("cdn.jsdelivr.net", ignoreCase = true)
     }
 
     private fun appendImageSuffix(url: String, suffix: String): String {

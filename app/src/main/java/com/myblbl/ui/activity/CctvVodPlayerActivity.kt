@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.WebSettings
@@ -21,6 +22,7 @@ import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.ui.base.AppToast
 import com.myblbl.core.ui.base.BaseActivity
 import com.myblbl.core.ui.base.ChoiceDialog
+import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.core.ui.system.ViewUtils
 import com.myblbl.databinding.ActivityCctvVodPlayerBinding
 import com.myblbl.feature.cctv.h5e.CctvH5eDataSource
@@ -30,11 +32,17 @@ import com.myblbl.feature.cctv.vod.CctvPlayInfo
 import com.myblbl.feature.cctv.vod.CctvVodApi
 import com.myblbl.feature.cctv.vod.CctvVodProgressStore
 import com.myblbl.feature.player.settings.PlayerSettingsStore
+import com.myblbl.feature.player.PlayerPlaybackPolicy
+import com.myblbl.feature.player.session.PlaybackService
+import com.myblbl.feature.player.session.PlaybackSessionCoordinator
+import com.myblbl.feature.player.session.PlaybackSessionInfo
 import com.myblbl.core.common.settings.AppSettingsDataStore
+import com.myblbl.core.common.settings.ExitDoubleConfirm
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
 import java.util.Locale
@@ -252,6 +260,8 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 加载圈换 B 站同款 load_data.gif 帧动画（裸 ProgressBar 的 indeterminate 动画在电视 ROM 动画缩放=0 下静止）
+        ImageLoader.loadDrawableRes(binding.loading, R.drawable.load_data)
         pageUrl = intent.getStringExtra(EXTRA_PAGE_URL).orEmpty()
         albumId = intent.getStringExtra(EXTRA_ALBUM_ID).orEmpty()
         episodeMode = intent.getIntExtra(EXTRA_EPISODE_MODE, 0)
@@ -346,7 +356,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         })
         // 自动隐藏不因焦点停留而取消：按键会重置 5 秒计时，停手后控制条隐藏、
         // 焦点由 hideController() 收回播放区（与普通播放器一致）。
-        updateQualityButton(getString(R.string.cctv_quality))
+        updateQualityButton(getString(R.string.video_quality))
     }
 
     /** 控制条上的播放/暂停图标随实际状态切换（暂停时显示播放三角）。 */
@@ -376,6 +386,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
 
     override fun onResume() {
         super.onResume()
+        PlaybackService.stop(this)
         webHost.onResume()
         ViewUtils.keepScreenOn(this, true)
         // 原生模式：回前台按用户意图恢复（非暂停态续播）
@@ -406,14 +417,21 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             (window.attributes.flags and android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
                 != 0) + " native=$nativeMode userPaused=$userPaused")
         persistProgress()
-        if (nativeMode) nativePlayer?.pause()
+        if (nativeMode) {
+            if (!PlaybackSessionCoordinator.startBackgroundIfAttached(this, nativePlayer)) {
+                nativePlayer?.pause()
+            }
+        }
         webHost.onPause()
         super.onPause()
     }
 
     override fun onDestroy() {
         persistProgress()
+        PlaybackService.stop(this)
+        PlaybackSessionCoordinator.detach(nativePlayer)
         releaseNativePlayback()
+        com.myblbl.feature.cctv.h5e.H5eWebViewDecryptor.release()
         handler.removeCallbacksAndMessages(null)
         episodesJob?.cancel()
         playbackSession++
@@ -938,7 +956,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         val options = QUALITY_LABELS
         ChoiceDialog.show(
             context = this,
-            title = getString(R.string.cctv_quality),
+            title = getString(R.string.video_quality),
             options = options,
             selectedIndex = currentQualityIndex,
             onDismiss = { scheduleControllerHide() }
@@ -964,7 +982,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         options.add(getString(R.string.cctv_quality_auto))
         // 720P 有 1200k/2000k 两档：高码率档缀「高码率」区分
         val labels = qualities.map { quality ->
-            val p = if (quality.height > 0) "${quality.height}P" else getString(R.string.cctv_quality)
+            val p = if (quality.height > 0) "${quality.height}P" else getString(R.string.video_quality)
             if (quality.height >= 720 && quality.bandwidth >= 2_000_000) "$p（高码率）" else p
         }
         options.addAll(labels)
@@ -973,7 +991,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             else 1 + qualities.indexOfFirst { it.url == selectedQualityUrl }
         ChoiceDialog.show(
             context = this,
-            title = getString(R.string.cctv_quality),
+            title = getString(R.string.video_quality),
             options = options,
             selectedIndex = selected,
             onDismiss = { scheduleControllerHide() }
@@ -985,7 +1003,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
                 setNativeQuality(url)
                 // 持久化画质偏好：下次播任意影视沿用（"auto"/档位数字；档位不在时回落最高档）
                 val saved = url?.let { vodQualityKey(it) } ?: VOD_QUALITY_AUTO
-                appSettings.putStringAsync(KEY_CCTV_VOD_QUALITY, saved)
+                appSettings.putStringBlocking(KEY_CCTV_VOD_QUALITY, saved)
                 AppLog.i(TAG, "nativeQuality -> ${options[index]} saved=$saved")
             }
             updateQualityButton(options[index])
@@ -1045,9 +1063,19 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         }
     }
 
+    /** 上下滑动切集：+1=下一集，-1=上一集（边界/分集表未就绪静默忽略，红果同款）。 */
+    private fun switchEpisodeRelative(delta: Int) {
+        val next = episodes.firstOrNull { it.index == currentEpisodeIndex + delta } ?: return
+        if (next.pageUrl == pageUrl) return
+        switchEpisode(next)
+    }
+
     private fun switchEpisode(episode: CctvEpisode) {
         // 切集清掉未决的快进/快退会话（挂起的延迟提交会把旧位置 seek 到新集上）
         endSeekSession()
+        // H5e WebView 解密会话跨集不通用（VMP 状态绑定当前流），切集即终结，
+        // 下一次分片解密时自动重建（lazy beginSession）。
+        com.myblbl.feature.cctv.h5e.H5eWebViewDecryptor.endSession()
         // 原生优先：极速模式开且有 guid 就走 ExoPlayer；WebView 是兜底路径
         if (nativeVodEnabled && !webFallbackLocked && episode.guid.isNotBlank()) {
             startNativeEpisode(episode)
@@ -1143,7 +1171,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         selectedQualityUrl = null
         currentPlayInfo = null
         nativeRetryCount = 0
-        updateQualityButton(getString(R.string.cctv_quality))
+        updateQualityButton(getString(R.string.video_quality))
         showLoading(true)
         playbackSession++
         pendingResumeMs = CctvVodProgressStore.load(this, albumId, currentEpisodeIndex)
@@ -1182,10 +1210,26 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         }
     }
 
+    /** 把当前原生 player 挂进媒体会话（后台播放/媒体通知用）。幂等：player 未变只刷新标题。 */
+    private fun attachPlaybackSession() {
+        val p = nativePlayer ?: return
+        PlaybackSessionCoordinator.attach(
+            context = this,
+            player = p,
+            info = PlaybackSessionInfo(
+                title = episodeTitle.ifBlank { getString(R.string.app_name) },
+                artist = "",
+                isLive = false
+            ),
+            activityIntent = intent
+        )
+    }
+
     /** 建（或复用）ExoPlayer 播放 h5e 地址；错误一次重试、两次回退 WebView。 */
     @OptIn(UnstableApi::class)
     private fun prepareNativePlayer(url: String, episode: CctvEpisode) {
         val player = nativePlayer ?: createNativePlayer().also { nativePlayer = it }
+        attachPlaybackSession()
         val session = playbackSession
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1195,6 +1239,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
                         playbackStarted = true
                         showLoading(false)
                         binding.textError.visibility = View.GONE
+                        attachPlaybackSession()
                         if (!resumeApplied && pendingResumeMs > 0) {
                             player.seekTo(pendingResumeMs)
                             resumeApplied = true
@@ -1219,6 +1264,9 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
                     AppLog.w(TAG, "nativeRetry #$nativeRetryCount idx=${episode.index}")
                     player.setMediaItem(MediaItem.fromUri(selectedQualityUrl ?: url))
                     player.prepare()
+                    // 重挂流后回到出错前的位置，不恢复=重试从 0 播（表现为
+                    // "播放一下缓冲又回到开始"，issue#130）
+                    if (positionMs > 0) player.seekTo(positionMs)
                     player.play()
                 } else {
                     fallbackToWebView(episode, "playerError-${error.errorCodeName}")
@@ -1260,7 +1308,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             .setConnectTimeoutMs(8_000)
             .setReadTimeoutMs(8_000)
             .setAllowCrossProtocolRedirects(true)
-        val dataSourceFactory = CctvH5eDataSource.Factory(http, vodMode = true).apply {
+        val dataSourceFactory = CctvH5eDataSource.Factory(http, vodMode = true, context = applicationContext).apply {
             // 同段解密三次失败=确定性解不出（wasm trap）：绕过 media3 错误传播链
             // （其内部恢复/重试要拖几十秒），直接切 WebView 续播同一集。
             fatalDecryptListener = { key ->
@@ -1297,7 +1345,16 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             )
         return ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
+            // 缓冲窗口对齐 BT（反编译 NativePlayerActivity:17089：buffer_max_sec
+            // 默认 30s，minBufferMs = max/2 = 15s）。此前没设 LoadControl，走 media3
+            // 默认 50s~50s；影视点播分片 4s/段，30s 前向约 7 段，足够扛网络抖动。
+            .setLoadControl(
+                androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 30_000, 2_500, 5_000)
+                    .build()
+            )
             .build()
+            .also(PlayerPlaybackPolicy::apply)
     }
 
     /** 原生失败回退：锁原生 + 走 WebView 播同一集（pageUrl 仍在）。 */
@@ -1360,9 +1417,16 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         saveTickCounter = 0
     }
 
-    /** 把当前进度写入本地（临近片尾会清掉记录）。 */
+    /**
+     * 把当前进度写入本地（临近片尾会清掉记录）。
+     *
+     * 位置还没起来（刚进页/起播失败回退）时必须跳过：save 对 positionMs<5s 的语义是
+     * 删记录，而 startNativeEpisode/startWebEpisode 都是先 persist 再 load 本集进度，
+     * 带着 0 落盘会把有效续播进度洗掉（issue#130「提示上次播到哪集但进去从头播」）。
+     */
     private fun persistProgress() {
         if (albumId.isBlank() || currentEpisodeIndex <= 0) return
+        if (positionMs <= 0L || durationMs <= 0L) return
         CctvVodProgressStore.save(
             context = this,
             albumId = albumId,
@@ -1483,11 +1547,14 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
                 if (ready >= 2 && !paused) showLoading(false)
 
                 // 元数据一到位就按本地记录续播（ready=1 时 duration 已有），
-                // 不必等到 ready>=2，少等一次缓冲
+                // 不必等到 ready>=2，少等一次缓冲。seek 是异步的：挂上 pending
+                // 保护，生效前的旧位置（0 附近）回传不再覆盖 positionMs（否则
+                // 5 秒落盘会把小值存回去，把好进度冲掉，issue#130）。
                 if (!resumeApplied && ready >= 1 && durationMs > 0) {
                     resumeApplied = true
                     if (pendingResumeMs > 0) {
                         AppLog.i(TAG, "resume from $pendingResumeMs")
+                        markPendingPageSeek(pendingResumeMs)
                         js("seekTo", pendingResumeMs)
                     }
                 }
@@ -1513,8 +1580,12 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
 
                 // 页面初始流是 360P（实测 640x360），而菜单默认勾着"超清"，
                 // 不主动切一次的话用户看到的就是标清画质。源最高只有 720P。
+                // 续播 seek 未落地前不升档（issue#130）：升档换流官方播放器会重置
+                // 位置，慢设备上换流恢复窗口（JS 轮询）赶不上就把续播抹成从头播。
+                // seek 生效（pending 清除）或超时（3s 兜底放行）后才允许升档。
                 if (!qualityAutoApplied && ready >= 2 && durationMs > 0 &&
-                    videoH in 1 until MAX_VIDEO_HEIGHT
+                    videoH in 1 until MAX_VIDEO_HEIGHT &&
+                    pendingPageSeekMs < 0
                 ) {
                     qualityAutoApplied = true
                     qualitySwitchAt = nowMs
@@ -1543,6 +1614,11 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         // 起播盖层随 loading 同步显隐：loading 结束时 video 已出画面、收敛样式
         // 也已注入，收起后露出的是纯播放态而不是网页原文。
         binding.webCover.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) {
+            // 滑动切集飞出屏的画面层归位（webCover 即将盖住全屏，归零藏在盖层后无感；
+            // 选集菜单/连播等非滑动路径位移本为 0，无副作用）
+            resetPlayerSurfaceTranslation()
+        }
     }
 
     private fun showError(message: String) {
@@ -1740,6 +1816,27 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         }
     }
 
+    // ==================== 触屏交互：旁听单击/双击 + 垂直滑动切集（画面跟手滑出） ====================
+
+    /** 滑动切集：DOWN 落点（raw 坐标）。 */
+    private var swipeDownX = 0f
+    private var swipeDownY = 0f
+
+    /** 本条触摸序列已判定为垂直滑动（主导轴判定后锁定，防斜滑中途改判）。 */
+    private var swipeEpisodeVertical = false
+
+    /** DOWN 落在播放UI（返回按钮/控制栏），本条序列不进滑动手势。 */
+    private var swipeEpisodeUiSession = false
+
+    // 注意：ViewConfiguration/resources 不得在字段初始化器直取（构造期 attach 前
+    // 取 resources 即崩），一律 by lazy
+    private val touchSlopPx by lazy { ViewConfiguration.get(this).scaledTouchSlop }
+
+    /** 切集触发阈值：屏高 12%（红果切集/直播切台同款公式）。 */
+    private val episodeSwipeThresholdPx by lazy {
+        (resources.displayMetrics.heightPixels * 0.12f).toInt().coerceAtLeast(80)
+    }
+
     /**
      * 触摸：单击画面切换我们自己的控制条显隐。
      *
@@ -1752,11 +1849,109 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
         // 以 DOWN 落点决定整条手势序列是否旁听，避免只喂半条序列给 GestureDetector。
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             touchOnBackButton = isInsideBackButton(event.x, event.y)
+            swipeEpisodeUiSession = touchOnBackButton || isTouchInPlayerUi(event)
+            swipeEpisodeVertical = false
+            swipeDownX = event.rawX
+            swipeDownY = event.rawY
         }
         if (!touchOnBackButton) {
             gestureDetector.onTouchEvent(event)
         }
+        handleEpisodeSwipeTouch(event)
         return super.dispatchTouchEvent(event)
+    }
+
+    /**
+     * 垂直滑动切集旁听状态机（上滑=下一集、下滑=上一集）：旧画面 1:1 跟手移出（黑底
+     * 跟随），松手过阈值飞出屏切集、没过/边界弹回。全程不消费事件（WebView 长按教训
+     * 见上）；滑动期间 GestureDetector 自身不会再触发 onSingleTapConfirmed，与单击/
+     * 双击天然互斥，无需去重。
+     */
+    private fun handleEpisodeSwipeTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (swipeEpisodeUiSession) return
+                val dx = event.rawX - swipeDownX
+                val dy = event.rawY - swipeDownY
+                if (!swipeEpisodeVertical &&
+                    abs(dy) > touchSlopPx && abs(dy) > abs(dx) * 1.2f
+                ) {
+                    swipeEpisodeVertical = true
+                    // 画面开始跟手滑出，控制栏杵在原地很怪，顺手收掉
+                    if (binding.controller.visibility == View.VISIBLE) hideController()
+                }
+                if (swipeEpisodeVertical) {
+                    translatePlayerSurface(dy)
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val vertical = swipeEpisodeVertical
+                val dy = event.rawY - swipeDownY
+                swipeEpisodeVertical = false
+                swipeEpisodeUiSession = false
+                if (!vertical) return
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    // 系统打断（来电/手势导航等）：画面弹回，不切集
+                    animatePlayerSurfaceBack()
+                    return
+                }
+                val delta = if (dy < 0) 1 else -1
+                // 边界（第 1 集再下滑/末集再上滑）或分集表未就绪：画面能动但松手必弹回，
+                // 跟手-弹回本身就是"到头了"的反馈
+                val target = episodes.firstOrNull { it.index == currentEpisodeIndex + delta }
+                if (abs(dy) >= episodeSwipeThresholdPx && target != null) {
+                    AppLog.i(TAG, "touch: 滑动切集 delta=$delta dy=$dy")
+                    // 先播飞出动画，结束后再切集：switchEpisode 的 showLoading 会同帧上
+                    // 遮罩+归位，若在跟手位移还在时就归零会闪跳回
+                    animatePlayerSurfaceOut(dy) {
+                        switchEpisodeRelative(delta)
+                        resetPlayerSurfaceTranslation()
+                    }
+                } else {
+                    animatePlayerSurfaceBack()
+                }
+            }
+        }
+    }
+
+    /** 触摸是否落在播放UI可交互元素（底部控制栏）范围内：命中则本条序列不做滑动切集。 */
+    private fun isTouchInPlayerUi(ev: MotionEvent): Boolean {
+        if (binding.controller.visibility != View.VISIBLE) return false
+        val rect = android.graphics.Rect()
+        if (!binding.controller.getGlobalVisibleRect(rect)) return false
+        // controller 顶部是渐变羽化 padding（视觉上仍属视频区），滑动应照常生效
+        rect.top += binding.controller.paddingTop
+        return rect.contains(ev.rawX.toInt(), ev.rawY.toInt())
+    }
+
+    /** 播放画面层（WebView 容器 + 原生 PlayerView）整体位移——跟手/飞出/弹回共用。 */
+    private fun translatePlayerSurface(dy: Float) {
+        // cancel 掉上一轮未跑完的弹回/飞出动画，避免动画持续回写覆盖跟手位移
+        binding.webContainer.animate().cancel()
+        binding.nativePlayerView.animate().cancel()
+        binding.webContainer.translationY = dy
+        binding.nativePlayerView.translationY = dy
+    }
+
+    /** 松手切集：画面沿滑动方向飞出屏（黑底跟随），动画结束后回调切集。 */
+    private fun animatePlayerSurfaceOut(dy: Float, onEnd: () -> Unit) {
+        val out = if (dy < 0) -resources.displayMetrics.heightPixels.toFloat()
+        else resources.displayMetrics.heightPixels.toFloat()
+        binding.webContainer.animate().translationY(out).setDuration(200L).withEndAction(onEnd).start()
+        binding.nativePlayerView.animate().translationY(out).setDuration(200L).start()
+    }
+
+    /** 未过阈值/边界/系统打断：画面弹回原位。 */
+    private fun animatePlayerSurfaceBack() {
+        binding.webContainer.animate().translationY(0f).setDuration(200L).start()
+        binding.nativePlayerView.animate().translationY(0f).setDuration(200L).start()
+    }
+
+    /** 画面层归位（取消动画+清位移）：切集遮罩上屏时调用，归位藏在遮罩后无感。 */
+    private fun resetPlayerSurfaceTranslation() {
+        binding.webContainer.animate().cancel()
+        binding.nativePlayerView.animate().cancel()
+        translatePlayerSurface(0f)
     }
 
     private fun isInsideBackButton(x: Float, y: Float): Boolean {
@@ -1787,7 +1982,8 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             hideController()
             return
         }
-        if (now - exitTime <= EXIT_INTERVAL_MS) {
+        // 退出二次确认（设置默认开）：关闭后单次 BACK 直接退出
+        if (!ExitDoubleConfirm.enabled(appSettings) || now - exitTime <= EXIT_INTERVAL_MS) {
             finish()
         } else {
             exitTime = now
@@ -1949,8 +2145,8 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
             if(!v)return 'novideo';
             if(cmd==='play'){if(P){P.play();}else{v.play();}markPaused(false);return 'ok';}
             if(cmd==='pause'){if(P){P.pause();}else{v.pause();}markPaused(true);return 'ok';}
-            if(cmd==='seek'){var d=v.duration||0;var t=v.currentTime+arg/1000;if(t<0)t=0;if(d>0&&t>d)t=d;v.currentTime=t;return 'ok';}
-            if(cmd==='seekTo'){var d0=v.duration||0;var t0=arg/1000;if(t0<0)t0=0;if(d0>0&&t0>d0)t0=d0;v.currentTime=t0;return 'ok';}
+            if(cmd==='seek'){var d=v.duration||0;var t=v.currentTime+arg/1000;if(t<0)t=0;if(d>0&&t>d)t=d;if(P){try{P.currentTime(t);}catch(e){v.currentTime=t;}}else{v.currentTime=t;}return 'ok';}
+            if(cmd==='seekTo'){var d0=v.duration||0;var t0=arg/1000;if(t0<0)t0=0;if(d0>0&&t0>d0)t0=d0;if(P){try{P.currentTime(t0);}catch(e){v.currentTime=t0;}}else{v.currentTime=t0;}return 'ok';}
             if(cmd==='restyle'){
               if(window.__mybiliRestyle){window.__mybiliRestyle();}
               try{window.scrollTo(0,0);}catch(e){}
@@ -1977,7 +2173,7 @@ class CctvVodPlayerActivity : BaseActivity<ActivityCctvVodPlayerBinding>() {
                   if(wasPaused){try{nv.pause();}catch(e){}}else{try{nv.play();}catch(e){}}
                   clearInterval(timer);
                 }
-                if(tries>25)clearInterval(timer);
+                if(tries>60)clearInterval(timer);
               },300);
               return 'ok clicked='+(li[arg].textContent||'').trim()+' items='+labels.join('/');
             }

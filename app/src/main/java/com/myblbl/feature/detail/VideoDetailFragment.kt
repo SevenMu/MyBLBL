@@ -21,11 +21,13 @@ import com.myblbl.R
 import com.myblbl.core.common.content.ContentFilter
 import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.common.settings.AppSettingsDataStore
+import com.myblbl.core.common.settings.EpisodeOrderPrefs
 import com.myblbl.core.common.time.TimeUtils
 import com.myblbl.core.navigation.VideoRouteNavigator
 import com.myblbl.core.ui.navigation.navigateBackFromUi
 import com.myblbl.databinding.FragmentSeriesDetailBinding
 import com.myblbl.event.AppEventHub
+import com.myblbl.model.favorite.planFavoriteDeal
 import com.myblbl.model.video.VideoModel
 import com.myblbl.model.video.VideoPvModel
 import com.myblbl.model.video.detail.Tag
@@ -117,13 +119,24 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
     private var isCoined = false
     private var isFavorited = false
 
+    // 互动数增量（issue#142）：点赞/投币/收藏成功后叠加到接口值上，重新拉取详情时归零
+    private var likeCountDelta = 0
+    private var coinCountDelta = 0
+    private var favoriteCountDelta = 0
+
     private var ugcEpisodes: List<UgcEpisode> = emptyList()
+
+    // 手动选过→用该合集记忆的排序（issue#161，按 aid 逐个记忆）；没选过→默认正序。
+    // aid 在 Fragment 构造期未知，等详情数据落地（applyViewDetail）时按当前 aid 加载
     private var ugcReverseOrder = false
 
     private var pendingFocusAid: Long = 0
 
-    private enum class PlaybackSource { NONE, PLAY_BUTTON, UGC_CARD }
+    private enum class PlaybackSource { NONE, PLAY_BUTTON, UGC_CARD, RELATED_CARD }
     private var lastPlaybackSource = PlaybackSource.NONE
+
+    /** 点推荐视频进播放页/新详情页前记录的 aid，返回时焦点回该推荐卡片（issue#119）。 */
+    private var lastRelatedFocusAid = 0L
 
     private var actionDialog: PlayerActionDialog? = null
     private var ownerDetailDialog: OwnerDetailDialog? = null
@@ -191,6 +204,7 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
                     val currentAid = videoView?.aid ?: videoModel?.aid ?: return@postDelayed
                     focusUgcCardByAid(currentAid)
                 }
+                PlaybackSource.RELATED_CARD -> focusRelatedCardByAid(lastRelatedFocusAid)
                 else -> {}
             }
         }, 150)
@@ -223,6 +237,44 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         }
     }
 
+    /** 返回详情页后焦点回推荐视频区：按记录的 aid 在 Related lane 内聚焦对应卡片。 */
+    private fun focusRelatedCardByAid(targetAid: Long, retry: Int = 2) {
+        val binding = _binding ?: return
+        if (targetAid <= 0L) return
+        val recyclerView = binding.recyclerView
+        val relatedRow = contentAdapter.currentList.indexOfFirst {
+            it is VideoDetailContentAdapter.Row.Related
+        }
+        AppLog.d(TAG, "focusRelatedCardByAid: targetAid=$targetAid relatedRow=$relatedRow retry=$retry")
+        if (relatedRow < 0) return
+        val laneHolder = recyclerView.findViewHolderForAdapterPosition(relatedRow)
+            as? VideoDetailContentAdapter.RelatedLaneViewHolder
+        if (laneHolder == null) {
+            // Related 行在屏外未布局：滚到行位置后异步重试（限次，防布局未稳定时死循环）
+            if (retry <= 0) {
+                AppLog.d(TAG, "focusRelatedCardByAid: give up, lane holder not laid out")
+                return
+            }
+            recyclerView.scrollToPosition(relatedRow)
+            recyclerView.postDelayed({
+                if (canTouchView()) focusRelatedCardByAid(targetAid, retry - 1)
+            }, 120)
+            return
+        }
+        val innerRv = laneHolder.innerRecyclerView
+        val adapter = innerRv.adapter as? VideoAdapter ?: return
+        for (i in 0 until innerRv.childCount) {
+            val child = innerRv.getChildAt(i)
+            val vh = innerRv.getChildViewHolder(child)
+            if (adapter.getItem(vh.bindingAdapterPosition)?.aid == targetAid) {
+                child.requestFocus()
+                AppLog.d(TAG, "focusRelatedCardByAid: focused pos=$i")
+                return
+            }
+        }
+        AppLog.d(TAG, "focusRelatedCardByAid: aid not found in lane children=${innerRv.childCount}")
+    }
+
     private fun setupViews() {
         binding.buttonBack1.setOnClickListener {
             navigateBackFromUi()
@@ -247,6 +299,7 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
             onUgcEpisodeClick = { v, model -> onUgcEpisodeClicked(v, model) },
             onUgcOrderToggle = { toggleUgcOrder() },
             onRelatedVideoClick = { model -> onRelatedVideoClicked(model) },
+            onStaffMemberClick = { staff -> showStaffMemberDialog(staff) },
             onDescriptionClick = { desc -> showDescriptionDialog(desc) },
             onBackFocus = {
                 val before = binding.root.findFocus()
@@ -410,6 +463,10 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         AppLog.d(TAG, "updateUI: title=${view.title}, tags=${detail.tags?.size}, pages=${view.pages?.size}, related=${detail.related?.size}")
         videoView = view
         currentDetail = detail
+        // 新详情落地即新的计数基线，清空本页互动增量（issue#142）
+        likeCountDelta = 0
+        coinCountDelta = 0
+        favoriteCountDelta = 0
 
         if (videoModel == null) {
             videoModel = VideoModel(
@@ -432,6 +489,8 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         if (bvid.isNullOrBlank()) bvid = view.bvid
 
         ugcEpisodes = view.ugcSeason?.sections?.flatMap { it.episodes ?: emptyList() } ?: emptyList()
+        // 每次详情数据落地按当前 aid 重读记忆（切视频/刷新都会走这里，与 toggleUgcOrder 的落盘值天然一致）
+        ugcReverseOrder = EpisodeOrderPrefs.loadManualChoice(EpisodeOrderPrefs.keyForUgcSeason(view.aid)) ?: false
 
         if (pendingFocusAid > 0) {
             updateUIForEpisodeSwitch(detail)
@@ -451,40 +510,25 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         loadOnlineWatching()
     }
 
+    /**
+     * 切集（合集 lane 点击）路径：与首载同走 buildRows+submitList 全量重建。
+     *
+     * 旧实现只 poke Header/lane 两个 ViewHolder，adapter 底下的 rows 仍是旧视频的数据：
+     * 后续任何 rebind（滚动回收、评论 tab 等 submitList）都会把旧视频信息「复活」；
+     * ViewHolder 查不到时两处又各自静默跳过——顶部与 lane 高亮各更新各的（issue#159
+     * 实照：顶部已是《何以当归2》，lane 计数/高亮还停在上一条 9/10，互切即「卡在原视频」）。
+     * buildRows 读 videoView（updateUI 分支前已换成新视频），全量重建后两处状态同源。
+     */
     private fun updateUIForEpisodeSwitch(detail: VideoDetailModel) {
-        val view = detail.view ?: return
         val focusAid = pendingFocusAid
         pendingFocusAid = 0
-
-        val headerHolder = binding.recyclerView.findViewHolderForAdapterPosition(0)
-            as? VideoDetailContentAdapter.VideoDetailHeadViewHolder
-        if (headerHolder != null) {
-            headerHolder.bind(view, detail.tags ?: emptyList(), isLiked, isCoined, isFavorited)
+        contentAdapter.submitList(buildRows(detail)) {
+            val recyclerView = _binding?.recyclerView ?: return@submitList
+            recyclerView.postDelayed({
+                if (!canTouchView()) return@postDelayed
+                focusUgcCardByAid(focusAid)
+            }, 150)
         }
-
-        val ugcRowIndex = contentAdapter.currentList.indexOfFirst {
-            it is VideoDetailContentAdapter.Row.UgcSeason
-        }
-        if (ugcRowIndex >= 0) {
-            val oldRow = contentAdapter.currentList[ugcRowIndex] as VideoDetailContentAdapter.Row.UgcSeason
-            val rawTitle = view.ugcSeason?.title.orEmpty()
-            val items = oldRow.items
-            val currentIdx = items.indexOfFirst { it.aid == view.aid }.let { if (it >= 0) it + 1 else 0 }
-            val seasonTitle = buildString {
-                append(getString(R.string.detail_ugc_collection))
-                if (rawTitle.isNotBlank()) append("·").append(rawTitle)
-                append("（").append(currentIdx).append("/").append(items.size).append("）")
-            }
-            val ugcHolder = binding.recyclerView.findViewHolderForAdapterPosition(ugcRowIndex)
-                as? VideoDetailContentAdapter.UgcSeasonLaneViewHolder
-            ugcHolder?.bind(seasonTitle, items, oldRow.isReverse, view.aid)
-        }
-
-        val recyclerView = _binding?.recyclerView ?: return
-        recyclerView.postDelayed({
-            if (!canTouchView()) return@postDelayed
-            focusUgcCardByAid(focusAid)
-        }, 150)
     }
 
     private fun buildRows(detail: VideoDetailModel): List<VideoDetailContentAdapter.Row> {
@@ -497,9 +541,19 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
                 tags = detail.tags ?: emptyList(),
                 isLiked = isLiked,
                 isCoined = isCoined,
-                isFavorited = isFavorited
+                isFavorited = isFavorited,
+                likeDelta = likeCountDelta,
+                coinDelta = coinCountDelta,
+                favoriteDelta = favoriteCountDelta
             )
         )
+
+        // 创作团队 lane（issue#151 联合投稿）：staff 非空=联合投稿，紧跟 Header 展示
+        // 全员+角色（UP主/参演/配音…）；非联合投稿保持原样不插行
+        val staffMembers = view.staff.orEmpty()
+        if (staffMembers.isNotEmpty()) {
+            rows.add(VideoDetailContentAdapter.Row.Staff(members = staffMembers))
+        }
 
         val hasSeason = ugcEpisodes.isNotEmpty()
         rows.add(
@@ -609,7 +663,14 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         if (headerIndex >= 0) {
             val newList = contentAdapter.currentList.toMutableList()
             val oldHeader = newList[headerIndex] as VideoDetailContentAdapter.Row.Header
-            newList[headerIndex] = oldHeader.copy(isLiked = isLiked, isCoined = isCoined, isFavorited = isFavorited)
+            newList[headerIndex] = oldHeader.copy(
+                isLiked = isLiked,
+                isCoined = isCoined,
+                isFavorited = isFavorited,
+                likeDelta = likeCountDelta,
+                coinDelta = coinCountDelta,
+                favoriteDelta = favoriteCountDelta
+            )
             contentAdapter.submitList(newList)
         }
     }
@@ -742,6 +803,8 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
 
     private fun onRelatedVideoClicked(model: VideoModel) {
         if (model.aid != 0L || model.bvid.isNotBlank()) {
+            lastPlaybackSource = PlaybackSource.RELATED_CARD
+            lastRelatedFocusAid = model.aid
             val relatedRow = contentAdapter.currentList
                 .find { it is VideoDetailContentAdapter.Row.Related } as? VideoDetailContentAdapter.Row.Related
             VideoRouteNavigator.openVideo(
@@ -757,6 +820,8 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
 
     private fun toggleUgcOrder() {
         ugcReverseOrder = !ugcReverseOrder
+        // 手动选择落盘记忆（issue#161）：退出重进不再回到默认正序
+        videoView?.aid?.takeIf { it > 0L }?.let { EpisodeOrderPrefs.save(EpisodeOrderPrefs.keyForUgcSeason(it), ugcReverseOrder) }
         val view = videoView ?: return
         val ugcSeasonIndex = contentAdapter.currentList.indexOfFirst {
             it is VideoDetailContentAdapter.Row.UgcSeason
@@ -1065,6 +1130,37 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         }
     }
 
+    /**
+     * 创作团队成员点击（issue#151 联合投稿）：staff → Owner 复用 UP 详情弹窗
+     * （投稿流/关注按钮全量能力）；Staff 不带 official_verify/认证字段，按无认证渲染。
+     */
+    private fun showStaffMemberDialog(staff: com.myblbl.model.video.detail.Staff) {
+        val currentAid = videoView?.aid ?: videoModel?.aid ?: 0L
+        val currentBvid = videoView?.bvid ?: videoModel?.bvid ?: ""
+
+        ownerDetailDialog?.dismiss()
+        ownerDetailDialog = OwnerDetailDialog(
+            context = requireContext(),
+            owner = com.myblbl.model.video.Owner(
+                mid = staff.mid,
+                name = staff.name,
+                face = staff.face
+            ),
+            onPlayVideo = { video, playQueue ->
+                VideoRouteNavigator.openVideo(
+                    context = requireContext(),
+                    video = video,
+                    playQueue = playQueue
+                )
+            },
+            currentAid = currentAid,
+            currentVideoId = currentBvid,
+            currentSeasonId = videoView?.ugcSeason?.id ?: 0L
+        ).apply {
+            show()
+        }
+    }
+
     private fun showDescriptionDialog(description: CharSequence) {
         val dialogBinding = com.myblbl.databinding.DialogDescriptionBinding
             .inflate(LayoutInflater.from(requireContext()))
@@ -1096,6 +1192,7 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
             }.onSuccess { response ->
                 if (response.isSuccess) {
                     isLiked = !isLiked
+                    likeCountDelta += if (isLiked) 1 else -1
                     updateActionButtonsDirectly()
                     toast(if (isLiked) getString(R.string.liked_) else getString(R.string.like))
                 } else {
@@ -1119,12 +1216,24 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
         val currentAid = videoView?.aid ?: videoModel?.aid ?: return
         val currentBvid = videoView?.bvid ?: videoModel?.bvid
         val coinCount = appSettings.getCachedString("give_coin_number")?.toIntOrNull()?.coerceIn(1, 2) ?: 2
+        // 投币同时点赞（issue#140，官方默认行为）：走投币接口原生 select_like，
+        // 一次请求同时完成，无需二次补赞；已点赞时不重复传
+        val alsoLike = !isLiked && appSettings.getCachedString("coin_also_like") != "关"
         viewLifecycleOwner.lifecycleScope.launch {
             runCatching {
-                videoRepository.giveCoin(currentAid, currentBvid, multiply = coinCount)
+                videoRepository.giveCoin(
+                    currentAid, currentBvid,
+                    multiply = coinCount,
+                    selectLike = if (alsoLike) 1 else 0
+                )
             }.onSuccess { response ->
                 if (response.isSuccess) {
                     isCoined = true
+                    coinCountDelta += coinCount
+                    if (alsoLike) {
+                        isLiked = true
+                        likeCountDelta += 1
+                    }
                     updateActionButtonsDirectly()
                     toast(getString(R.string.toast_coin_success))
                 } else {
@@ -1149,22 +1258,29 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
                 toast(getString(R.string.toast_favorite_folder_not_ready))
                 return@launch
             }
-            val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid)
+            val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid, rid = currentAid)
             val folders = folderResult.getOrNull()?.data?.list.orEmpty()
-            val defaultFolder = folders.firstOrNull()
-            if (defaultFolder == null) {
+            if (folders.isEmpty()) {
                 toast(getString(R.string.toast_no_available_folder))
                 return@launch
             }
-            val folderId = defaultFolder.id.toString()
-            val result = if (isFavorited) {
-                favoriteRepository.removeFavorite(currentAid, folderId)
-            } else {
-                favoriteRepository.addFavorite(currentAid, folderId)
+            // 取消收藏必须删视频真实所在的夹（fav_state==1），不能固定删默认夹：
+            // 默认夹里没有这个视频时服务端对「删除不存在的收藏」幂等返回成功，客户端误判，
+            // 用户反复重试会让同一 rid 连续 deal，触发收藏接口账号级风控（issue#156 HTTP 412）
+            val plan = planFavoriteDeal(folders)
+            if (plan.isEmpty) {
+                toast(getString(R.string.toast_no_available_folder))
+                return@launch
             }
+            val result = favoriteRepository.updateFavorite(
+                currentAid,
+                addMediaIds = plan.addMediaIds,
+                delMediaIds = plan.delMediaIds
+            )
             result.onSuccess { response ->
                 if (response.isSuccess) {
-                    isFavorited = !isFavorited
+                    isFavorited = plan.favoritedAfter
+                    favoriteCountDelta += if (isFavorited) 1 else -1
                     updateActionButtonsDirectly()
                     toast(
                         if (isFavorited) getString(R.string.collection_)
@@ -1188,6 +1304,10 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
             runCatching { videoRepository.tripleAction(currentAid, currentBvid) }
                 .onSuccess { response ->
                     if (response.isSuccess) {
+                        // 互动数增量（issue#142）：只对本次由未操作变为已操作的项 +1，三连接口固定投 2 币
+                        if (!isLiked) likeCountDelta += 1
+                        if (!isCoined) coinCountDelta += 2
+                        if (!isFavorited) favoriteCountDelta += 1
                         isLiked = true
                         isCoined = true
                         isFavorited = true
@@ -1207,8 +1327,14 @@ class VideoDetailFragment : androidx.fragment.app.Fragment() {
     private fun updateActionButtonsDirectly() {
         val binding = _binding ?: return
         val holder = binding.recyclerView.findViewHolderForAdapterPosition(0)
-            as? VideoDetailContentAdapter.VideoDetailHeadViewHolder ?: return
+            as? VideoDetailContentAdapter.VideoDetailHeadViewHolder
+        if (holder == null) {
+            // 头部已滚出屏幕被回收：把状态+增量写回 Row，等重新绑定由 bind 落地（issue#142）
+            updateActionStateAndRefresh()
+            return
+        }
         holder.updateActionButtons(isLiked, isCoined, isFavorited)
+        holder.updateStatCounts(likeCountDelta, coinCountDelta, favoriteCountDelta)
     }
 
     private fun canTouchView(): Boolean {

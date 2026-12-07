@@ -22,6 +22,18 @@ enum class SubtitleDefaultMode {
     AUTO
 }
 
+/**
+ * 恢复播放进度三态：
+ * ON = 恢复 + 显示提示条（3 秒窗口内按返回键/点提示条可从头播放）；
+ * ON_SILENT = 静默恢复，不显示提示条（随之没有「返回键从头播放」入口，返回键即正常退出）；
+ * OFF = 不恢复，从 0 开始播。
+ */
+enum class ResumePlaybackMode {
+    OFF,
+    ON,
+    ON_SILENT
+}
+
 data class PlayerSettings(
     val defaultVideoQualityId: Int? = VideoQualityDefaults.DEFAULT_VIDEO_QUALITY_ID,
     val defaultAudioQualityId: Int? = VideoQualityDefaults.DEFAULT_AUDIO_QUALITY_ID,
@@ -51,7 +63,7 @@ data class PlayerSettings(
     // 音乐区视频默认 1 倍速：开启后音乐区视频起播按 1.0x，不受默认倍速影响。
     val musicZoneNormalSpeed: Boolean = false,
     val fastSeekSeconds: Int = 10,
-    val resumePlayback: Boolean = true,
+    val resumeMode: ResumePlaybackMode = ResumePlaybackMode.ON,
     val sponsorBlockEnabled: Boolean = true,
     val sponsorBlockAutoSkip: Boolean = true,
     // 番剧/影视官方片头片尾自动跳过（pgc playurl clip_info_list）。官方运营打点，默认开。
@@ -62,7 +74,12 @@ data class PlayerSettings(
     // 无缝切清晰度：满足条件时用多清晰度 DASH MPD 源替代单档源，切档不重建播放器。默认开启。
     val seamlessQualitySwitch: Boolean = true,
     // 时间常驻显示：开启后播放画面右上角常驻显示时间（控制栏呼出时避让，控制栏本身带时钟）。默认关。
-    val showAlwaysOnClock: Boolean = false
+    val showAlwaysOnClock: Boolean = false,
+    // 片尾连播提醒卡（issue#149）：开=片尾提前弹「即将播放」卡倒计时后切集（原行为）；
+    // 关=不弹卡不倒计时，播完（STATE_ENDED）直接连播下一集。默认开。
+    val autoNextReminder: Boolean = true,
+    // 后台播放：开=切到后台继续出声（MediaSessionService 前台服务托管会话）；关=切后台暂停。默认关。
+    val backgroundPlayback: Boolean = false
 )
 
 private object VideoQualityDefaults {
@@ -90,8 +107,14 @@ object PlayerSettingsStore {
     const val KEY_SHOW_LIVE_SUPER_CHAT = "show_live_super_chat"
     // 与 SettingsFragment.KEY_SHOW_CHAPTER_BAR 同键；存储值"开/关"（parseToggle 口径），默认关。
     const val KEY_SHOW_CHAPTER_BAR = "show_chapter_bar"
+    // 与 SettingsFragment.KEY_BACKGROUND_PLAYBACK 同键；存储值"开/关"（parseToggle 口径），默认关。
+    const val KEY_BACKGROUND_PLAYBACK = "background_playback"
+    // 与 SettingsFragment.KEY_DM_BLOCK_LOTTERY 同键；存储值"开/关"（parseToggle 口径），默认关。
+    const val KEY_BLOCK_LOTTERY_DANMAKU = "dm_block_lottery"
     private const val KEY_AFTER_PLAY = "after_play"
     private const val KEY_PLAY_FINISH_EXIT_PLAYER = "play_finish_exit_player"
+    // 与 SettingsFragment.KEY_AUTO_NEXT_REMINDER 同键；存储值"开/关"（parseToggle 口径），默认开。
+    private const val KEY_AUTO_NEXT_REMINDER = "auto_next_reminder"
     private const val KEY_SUBTITLE_DEFAULT_MODE = "subtitle_default_mode"
     private const val KEY_SUBTITLE_PREFERRED_LAN = "subtitle_preferred_lan"
     private const val KEY_SUBTITLE_TEXT_SIZE = "subtitle_text_size"
@@ -104,6 +127,8 @@ object PlayerSettingsStore {
     private const val KEY_SHOW_PLAYBACK_RATE = "show_playback_rate"
     private const val KEY_MUSIC_ZONE_NORMAL_SPEED = "music_zone_normal_speed"
     private const val KEY_FF_SEEK_SECOND = "ff_seek_second"
+    // 恢复播放进度三态（ResumePlaybackMode）：存储值"开启/开启但不提示/关闭"（parseResumeMode 口径）；
+    // 旧布尔值"开/关"读盘时兼容归一，不再写入。
     private const val KEY_RESUME_PLAYBACK = "resume_playback"
     private const val KEY_SPONSOR_BLOCK_ENABLED = "sponsor_block_enabled"
     private const val KEY_SPONSOR_BLOCK_AUTO_SKIP = "sponsor_block_auto_skip"
@@ -129,6 +154,8 @@ object PlayerSettingsStore {
             append(readSetting(KEY_AFTER_PLAY).orEmpty())
             append("|")
             append(readSetting(KEY_PLAY_FINISH_EXIT_PLAYER).orEmpty())
+            append("|")
+            append(readSetting(KEY_AUTO_NEXT_REMINDER).orEmpty())
             append("|")
             append(readSetting(KEY_SUBTITLE_DEFAULT_MODE).orEmpty())
             append("|")
@@ -173,6 +200,9 @@ object PlayerSettingsStore {
             append(readSetting(KEY_SHOW_CHAPTER_BAR).orEmpty())
             append("|")
             append(readSetting(KEY_SHOW_ALWAYS_ON_CLOCK).orEmpty())
+            append("|")
+            // 新增开关必须同步进快照，否则设置页写入后其他 key 未变会命中旧缓存读到默认值
+            append(readSetting(KEY_BACKGROUND_PLAYBACK).orEmpty())
         }
         if (snapshot == lastSettingsSnapshot) {
             return cachedSettings!!
@@ -204,6 +234,10 @@ object PlayerSettingsStore {
             },
             exitPlayerWhenPlaybackFinished = parseToggle(
                 readSetting(KEY_PLAY_FINISH_EXIT_PLAYER),
+                defaultValue = true
+            ),
+            autoNextReminder = parseToggle(
+                readSetting(KEY_AUTO_NEXT_REMINDER),
                 defaultValue = true
             ),
             subtitleDefaultMode = parseSubtitleDefaultMode(
@@ -266,10 +300,7 @@ object PlayerSettingsStore {
                 ?.toIntOrNull()
                 ?.coerceIn(5, 60)
                 ?: 10,
-            resumePlayback = parseToggle(
-                readSetting(KEY_RESUME_PLAYBACK),
-                defaultValue = true
-            ),
+            resumeMode = parseResumeMode(readSetting(KEY_RESUME_PLAYBACK)),
             sponsorBlockEnabled = parseToggle(
                 readSetting(KEY_SPONSOR_BLOCK_ENABLED),
                 defaultValue = true
@@ -293,6 +324,10 @@ object PlayerSettingsStore {
             showAlwaysOnClock = parseToggle(
                 readSetting(KEY_SHOW_ALWAYS_ON_CLOCK),
                 defaultValue = false
+            ),
+            backgroundPlayback = parseToggle(
+                readSetting(KEY_BACKGROUND_PLAYBACK),
+                defaultValue = false
             )
         )
         cachedSettings = settings
@@ -301,7 +336,7 @@ object PlayerSettingsStore {
     }
 
     fun saveAfterPlayMode(mode: AfterPlayMode) {
-        appSettings.putStringAsync(KEY_AFTER_PLAY, mode.toSettingValue())
+        appSettings.putStringBlocking(KEY_AFTER_PLAY, mode.toSettingValue())
         cachedSettings = cachedSettings?.copy(afterPlayMode = mode)
         lastSettingsSnapshot = null
     }
@@ -311,7 +346,7 @@ object PlayerSettingsStore {
         val normalized = lan.trim()
         if (normalized.isBlank()) return
         if (cachedSettings?.subtitlePreferredLan == normalized) return
-        appSettings.putStringAsync(KEY_SUBTITLE_PREFERRED_LAN, normalized)
+        appSettings.putStringBlocking(KEY_SUBTITLE_PREFERRED_LAN, normalized)
         cachedSettings = cachedSettings?.copy(subtitlePreferredLan = normalized)
         lastSettingsSnapshot = null
     }
@@ -319,7 +354,7 @@ object PlayerSettingsStore {
     /** 播放页 SC 开关按钮切换即时落盘（存储值「开/关」，与设置页 toggle 同口径）。 */
     fun saveShowLiveSuperChat(enabled: Boolean) {
         if (cachedSettings?.showLiveSuperChat == enabled) return
-        appSettings.putStringAsync(KEY_SHOW_LIVE_SUPER_CHAT, if (enabled) "开" else "关")
+        appSettings.putStringBlocking(KEY_SHOW_LIVE_SUPER_CHAT, if (enabled) "开" else "关")
         cachedSettings = cachedSettings?.copy(showLiveSuperChat = enabled)
         lastSettingsSnapshot = null
     }
@@ -387,8 +422,14 @@ object PlayerSettingsStore {
         appSettings.getCachedString(KEY_SOFTWARE_VIDEO_DECODER) == "开"
 
     fun saveSoftwareDecoderEnabled(enabled: Boolean) {
-        appSettings.putStringAsync(KEY_SOFTWARE_VIDEO_DECODER, if (enabled) "开" else "关")
+        appSettings.putStringBlocking(KEY_SOFTWARE_VIDEO_DECODER, if (enabled) "开" else "关")
     }
+
+    /**
+     * 直播「屏蔽抽奖弹幕」开关（实时读内存缓存，弹幕每条都问）。未设置过视为"关"。
+     */
+    fun isLotteryDanmakuBlocked(): Boolean =
+        appSettings.getCachedString(KEY_BLOCK_LOTTERY_DANMAKU) == "开"
 
     private fun parseToggle(value: String?, defaultValue: Boolean): Boolean {
         return when (value?.trim()) {
@@ -417,6 +458,17 @@ object PlayerSettingsStore {
             "关闭字幕", "OFF", "false", "FALSE", "0" -> SubtitleDefaultMode.OFF
             "自动字幕", "AUTO" -> SubtitleDefaultMode.AUTO
             else -> SubtitleDefaultMode.AUTO
+        }
+    }
+
+    // 恢复播放进度：同 key（resume_playback）从布尔开关升级为三态。
+    // 老账号兼容：旧布尔值"开"→开启（带提示）、"关"→关闭，未设置/未知值→默认开启。
+    private fun parseResumeMode(value: String?): ResumePlaybackMode {
+        return when (value?.trim()) {
+            "开启但不提示" -> ResumePlaybackMode.ON_SILENT
+            "关闭", "关", "false", "FALSE", "0" -> ResumePlaybackMode.OFF
+            "开启", "开", "true", "TRUE", "1" -> ResumePlaybackMode.ON
+            else -> ResumePlaybackMode.ON
         }
     }
 }

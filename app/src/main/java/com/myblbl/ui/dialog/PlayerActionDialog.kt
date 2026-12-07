@@ -1,5 +1,7 @@
 package com.myblbl.ui.dialog
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.content.Context
 import android.view.KeyEvent
 import android.view.LayoutInflater
@@ -16,6 +18,7 @@ import com.myblbl.R
 import com.myblbl.core.ui.decoration.LinearSpacingItemDecoration
 import com.myblbl.databinding.DialogActionBinding
 import com.myblbl.model.favorite.FavoriteFolderModel
+import com.myblbl.model.favorite.planFavoriteDeal
 import com.myblbl.network.session.ActionError
 import com.myblbl.network.session.SessionStateRepository
 import com.myblbl.repository.FavoriteRepository
@@ -101,7 +104,13 @@ class PlayerActionDialog(
             }
             scope.launch {
                 runCatching {
-                    videoRepository.giveCoin(aid, safeBvid, multiply = selectedCoinMultiply, selectLike = 0)
+                    // 投币同时点赞（issue#140）：与详情页同款开关，走接口原生 select_like
+                    val alsoLike = !isLiked && appSettings.getCachedString("coin_also_like") != "关"
+                    videoRepository.giveCoin(
+                        aid, safeBvid,
+                        multiply = selectedCoinMultiply,
+                        selectLike = if (alsoLike) 1 else 0
+                    )
                 }.onSuccess { response ->
                     if (response.isSuccess) {
                         isCoined = true
@@ -134,22 +143,26 @@ class PlayerActionDialog(
                     toast(context.getString(R.string.dialog_favorite_folder_not_loaded))
                     return@launch
                 }
-                val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid)
+                val folderResult = favoriteRepository.getFavoriteFolders(currentUserMid, rid = aid)
                 val folders = folderResult.getOrNull()?.data?.list.orEmpty()
-                val defaultFolder = folders.firstOrNull()
-                if (defaultFolder == null) {
+                if (folders.isEmpty()) {
                     toast(context.getString(R.string.dialog_no_available_favorite_folder))
                     return@launch
                 }
-                val folderId = defaultFolder.id.toString()
-                val result = if (isFavorited) {
-                    favoriteRepository.removeFavorite(aid, folderId)
-                } else {
-                    favoriteRepository.addFavorite(aid, folderId)
+                // 取消收藏必须删视频真实所在的夹（fav_state==1），不能固定删默认夹
+                val plan = planFavoriteDeal(folders)
+                if (plan.isEmpty) {
+                    toast(context.getString(R.string.dialog_no_available_favorite_folder))
+                    return@launch
                 }
+                val result = favoriteRepository.updateFavorite(
+                    aid,
+                    addMediaIds = plan.addMediaIds,
+                    delMediaIds = plan.delMediaIds
+                )
                 result.onSuccess { response ->
                     if (response.isSuccess) {
-                        isFavorited = !isFavorited
+                        isFavorited = plan.favoritedAfter
                         renderState()
                         toast(
                         if (isFavorited) context.getString(R.string.collection_)
@@ -298,10 +311,8 @@ class PlayerActionDialog(
         iconView: androidx.appcompat.widget.AppCompatImageView,
         textView: androidx.appcompat.widget.AppCompatTextView
     ) {
-        val color = ContextCompat.getColor(
-            context,
-            if (enabled) R.color.pink else R.color.textColor
-        )
+        val color = if (enabled) ContextCompat.getColor(context, R.color.pink)
+        else resolveThemedTextColor(binding.root.context, android.R.attr.textColorPrimary, 0xFFEEEEEE.toInt())
         iconView.imageTintList = android.content.res.ColorStateList.valueOf(color)
         textView.setTextColor(color)
     }
@@ -333,7 +344,8 @@ class PlayerActionDialog(
             return
         }
         scope.launch {
-            favoriteRepository.getFavoriteFolders(currentUserMid)
+            // 必须带 rid 查询，否则 fav_state 全为 0，无法判断视频当前在哪些夹里
+            favoriteRepository.getFavoriteFolders(currentUserMid, rid = aid)
                 .onSuccess { response ->
                     if (!response.isSuccess) {
                         toast(response.errorMessage)
@@ -372,17 +384,23 @@ class PlayerActionDialog(
             val folder = folders.getOrNull(position) ?: return@FavoriteFolderDialogAdapter
             dialog.dismiss()
             scope.launch {
-                val result = if (isFavorited) {
-                    favoriteRepository.removeFavorite(aid, folder.id.toString())
-                } else {
-                    favoriteRepository.addFavorite(aid, folder.id.toString())
+                // 目标夹未收藏 → add 目标夹 + del 其它已收藏夹（换夹，一次请求）
+                val plan = planFavoriteDeal(folders, folder.id)
+                if (plan.isEmpty) {
+                    toast(context.getString(R.string.dialog_no_available_favorite_folder))
+                    return@launch
                 }
+                val result = favoriteRepository.updateFavorite(
+                    aid,
+                    addMediaIds = plan.addMediaIds,
+                    delMediaIds = plan.delMediaIds
+                )
                 result.onSuccess { response ->
                     if (response.isSuccess) {
-                        isFavorited = !isFavorited
+                        isFavorited = plan.favoritedAfter
                         renderState()
                         toast(
-                            if (isFavorited) {
+                            if (plan.addMediaIds != null) {
                                 context.getString(R.string.dialog_favorited_to_format, folder.title)
                             } else {
                                 context.getString(R.string.dialog_unfavorited_from_format, folder.title)
@@ -420,7 +438,7 @@ class PlayerActionDialog(
 
     private fun persistCoinMultiply(value: Int) {
         val normalized = value.coerceAtLeast(1)
-        appSettings.putStringAsync(KEY_GIVE_COIN_NUMBER_SETTINGS, normalized.toString())
+        appSettings.putStringBlocking(KEY_GIVE_COIN_NUMBER_SETTINGS, normalized.toString())
     }
 
     private fun checkLogin(): Boolean {

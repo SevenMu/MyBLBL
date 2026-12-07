@@ -1,6 +1,7 @@
 package com.myblbl.ui.adapter
 
 import android.view.LayoutInflater
+import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
@@ -49,6 +50,7 @@ class SettingAdapter(
                         oldItem.model.key == newItem.model.key &&
                             oldItem.model.title == newItem.model.title &&
                             oldItem.model.info == newItem.model.info &&
+                            oldItem.model.description == newItem.model.description &&
                             oldItem.slot == newItem.slot
                     else -> false
                 }
@@ -58,9 +60,10 @@ class SettingAdapter(
 
     private var focusedPosition = RecyclerView.NO_POSITION
 
-    fun setData(newRows: List<SettingRow>) {
+    /** commitCallback：diff 落地（新列表已生效）后才回调，调用方才能可靠按新列表落焦。 */
+    fun setData(newRows: List<SettingRow>, commitCallback: (() -> Unit)? = null) {
         focusedPosition = RecyclerView.NO_POSITION
-        submitList(newRows)
+        submitList(newRows, commitCallback)
     }
 
     override fun getItemViewType(position: Int): Int {
@@ -183,6 +186,13 @@ class SettingAdapter(
         fun bindContent(row: SettingRow.Item) {
             binding.tvTitle.text = row.model.title
             binding.tvInfo.text = row.model.info
+            // 说明小字：无描述时收起不占行
+            if (row.model.description.isNotBlank()) {
+                binding.tvDesc.text = row.model.description
+                binding.tvDesc.visibility = View.VISIBLE
+            } else {
+                binding.tvDesc.visibility = View.GONE
+            }
         }
 
         fun bindFocusState(isFocused: Boolean, slot: Int) {

@@ -32,7 +32,6 @@ import android.widget.TextClock
 import android.widget.TextView
 import android.view.ViewStub
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.OvershootInterpolator
 import androidx.annotation.OptIn
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.media3.common.C
@@ -111,6 +110,10 @@ class MyPlayerView @JvmOverloads constructor(
         private const val KEYCODE_SYSTEM_NAVIGATION_LEFT_COMPAT = 282
         private const val KEYCODE_SYSTEM_NAVIGATION_RIGHT_COMPAT = 283
         private const val STARTUP_BUFFERING_INDICATOR_DELAY_MS = 700L
+        // 评论面板分屏（issue#150）：小窗宽度占比与过渡时长（时长对齐评论面板右缘抽屉动画 200ms）。
+        // 占比 0.61：评论面板宽≈38.5% 屏宽（px740/1920 基准，UiScale 等比），仅留 ~0.5% 缝隙
+        private const val COMMENT_SPLITSCREEN_WIDTH_RATIO = 0.61f
+        private const val COMMENT_SPLITSCREEN_ANIM_DURATION_MS = 200L
         // 对齐 blbl DEFAULT_BUFFERING_OVERLAY_SHOW_DELAY_MS：播放中 BUFFERING 满 1s
         // 才弹遮罩，seek 后几百 ms 的正常缓冲不打扰画面（原 150ms 近乎立弹）
         private const val REBUFFER_BUFFERING_INDICATOR_DELAY_MS = 1_000L
@@ -157,6 +160,10 @@ class MyPlayerView @JvmOverloads constructor(
     private var resumeHintPositionText: TextView? = null
     private var qualitySwitchingHideRunnable: Runnable? = null
     private var qualitySwitchingTargetName: String? = null
+    // 续播提示当前生效文案（非 null=提示处于 3s 窗口内）。画质切换提示复用同一容器，
+    // 展示期间会覆盖续播文案（issue#128 反馈「续播提示只显示不到1秒」的根因）：
+    // 用它标记续播提示还活着，画质流程收尾时恢复显示剩余窗口。
+    private var activeResumeHintText: String? = null
 
     private var player: ExoPlayer? = null
     private var showBuffering: Int = SHOW_BUFFERING_WHEN_PLAYING
@@ -189,7 +196,7 @@ class MyPlayerView @JvmOverloads constructor(
     private var pendingScSwitchEnabled: Boolean? = null
     private var pendingMirrorVisible: Boolean? = null
     private var pendingPlaySpeedButtonVisible: Boolean? = null
-    private var pendingNextPreviousVisible: Boolean? = null
+    private var pendingNextPreviousVisible: Pair<Boolean, Boolean>? = null
     private var pendingFfReVisible: Boolean? = null
     private var pendingEpisodeButtonVisible: Boolean? = null
     private var pendingActionButtonVisible: Boolean? = null
@@ -212,19 +219,21 @@ class MyPlayerView @JvmOverloads constructor(
     private var pendingDmMaskRequest: DmMaskRequest? = null
 
     private var touchInterceptListener: ((MotionEvent) -> Boolean)? = null
-    private var douyinPreviewLayer: FrameLayout? = null
-    private var douyinPreviewImage: ImageView? = null
-    private var douyinPreviewTitle: AppCompatTextView? = null
     private var isDouyinDragging = false
+    // 评论面板分屏（issue#150 建议）：面板打开期间视频缩小为左侧居中的 16:9 小窗
+    private var commentSplitscreenActive = false
     private var douyinDragDirection: DouyinSwipeDirection? = null
     private var douyinDragHasTarget = false
     private var douyinTransitionRunning = false
     private var douyinGestureCommittedTransition = false
     private var douyinTouchStartedInInteractiveArea = false
-    private var douyinPendingTargetOffset = 0f
     private var douyinFirstFrameWaitRegistered = false
-    private val douyinCommitThresholdRatio = 0.22f
-    private val douyinAnimationDurationMs = 220L
+
+    /** 提交阈值：屏高 12%（红果/直播/CCTV点播滑动切换同款公式）。 */
+    private val douyinCommitThresholdPx by lazy {
+        (resources.displayMetrics.heightPixels * 0.12f).toInt().coerceAtLeast(80)
+    }
+    private val douyinAnimationDurationMs = 200L
 
     private val controllerComponentListener = object : MyPlayerControlView.VisibilityListener {
         override fun onVisibilityChange(visibility: Int) {
@@ -604,7 +613,6 @@ class MyPlayerView @JvmOverloads constructor(
 
         bufferingView?.visibility = GONE
         errorMessageView?.visibility = GONE
-        setupDouyinPreviewLayer()
 
         AppLog.i("PlayerViewPerf", "setupController deferred")
         val settingStartMs = SystemClock.elapsedRealtime()
@@ -632,48 +640,6 @@ class MyPlayerView @JvmOverloads constructor(
         }
     }
 
-
-    private fun setupDouyinPreviewLayer() {
-        if (douyinPreviewLayer != null) return
-        val layer = FrameLayout(context).apply {
-            visibility = GONE
-            alpha = 0f
-            setBackgroundColor(Color.BLACK)
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-        val image = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-        val dim = View(context).apply {
-            setBackgroundColor(0x66000000)
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        }
-        val title = ScaledTextView(context).apply {
-            setTextColor(Color.WHITE)
-            setTextSize(
-                android.util.TypedValue.COMPLEX_UNIT_PX,
-                resources.getDimension(R.dimen.px44)
-            )
-            maxLines = 2
-            includeFontPadding = false
-            setShadowLayer(6f, 0f, 2f, Color.BLACK)
-            val horizontal = resources.getDimensionPixelSize(R.dimen.px50)
-            val bottom = resources.getDimensionPixelSize(R.dimen.px120)
-            setPadding(horizontal, 0, horizontal, 0)
-            layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.BOTTOM
-                bottomMargin = bottom
-            }
-        }
-        layer.addView(image)
-        layer.addView(dim)
-        layer.addView(title)
-        addView(layer)
-        douyinPreviewLayer = layer
-        douyinPreviewImage = image
-        douyinPreviewTitle = title
-    }
 
     private fun ensureController(reason: String): MyPlayerControlView? {
         controller?.let { return it }
@@ -747,7 +713,7 @@ class MyPlayerView @JvmOverloads constructor(
         pendingScSwitchEnabled?.let(target::scSwitchButtonChange)
         pendingMirrorVisible?.let(target::showHideMirrorButton)
         pendingPlaySpeedButtonVisible?.let(target::showHidePlaySpeedButton)
-        pendingNextPreviousVisible?.let(target::showHideNextPrevious)
+        pendingNextPreviousVisible?.let { (prevShow, nextShow) -> target.showHideNextPrevious(prevShow, nextShow) }
         pendingFfReVisible?.let(target::showHideFfRe)
         pendingEpisodeButtonVisible?.let(target::showHideEpisodeButton)
         pendingActionButtonVisible?.let(target::showHideActionButton)
@@ -780,9 +746,23 @@ class MyPlayerView @JvmOverloads constructor(
             if (isShowing) {
                 controller?.removeHideCallbacks()
             } else if (controller?.isFullyVisible() == true) {
+                // 主恢复在 onHideAnimationStart（GONE 前焦点已就位）；这里幂等
+                // 补一次 + 复位自动隐藏计时（issue#140 两段跳变修复）
+                val before = findViewById<View>(android.R.id.content)?.findFocus()
                 controller?.restoreRememberedFocus()
+                val after = findViewById<View>(android.R.id.content)?.findFocus()
+                AppLog.d("SettingFocus", "goneCb: before=${before?.javaClass?.simpleName}#${before?.id?.let { resources.getResourceEntryName(it) }} after=${after?.javaClass?.simpleName}#${after?.id?.let { resources.getResourceEntryName(it) }}")
                 controller?.resetHideCallbacks()
             }
+        }
+        settingView?.setOnHideAnimationStartListener {
+            val before = findViewById<View>(android.R.id.content)?.findFocus()
+            AppLog.d("SettingFocus", "hideStart: focused=${before?.javaClass?.simpleName}#${before?.id?.let { resources.getResourceEntryName(it) }}")
+            if (controller?.isFullyVisible() != false) {
+                controller?.restoreRememberedFocus()
+            }
+            val after = findViewById<View>(android.R.id.content)?.findFocus()
+            AppLog.d("SettingFocus", "hideStart restored: focused=${after?.javaClass?.simpleName}#${after?.id?.let { resources.getResourceEntryName(it) }}")
         }
         settingView?.setOnPlayerSettingInnerChange(object : OnPlayerSettingInnerChange {
             override fun onAspectRatioChange(ratio: Int) {
@@ -813,7 +793,7 @@ class MyPlayerView @JvmOverloads constructor(
                 syncDanmakuSettings()
             }
 
-            override fun onDmSpeed(speed: Int) {
+            override fun onDmSpeed(speed: Float) {
                 syncDanmakuSettings()
             }
 
@@ -1109,7 +1089,7 @@ class MyPlayerView @JvmOverloads constructor(
         pauseIndicatorView?.visibility = if (isPaused) VISIBLE else GONE
     }
 
-    private fun maybeShowController(isForced: Boolean) {
+    private fun maybeShowController(isForced: Boolean, focusPlayPause: Boolean = true) {
         if (!useController() || player == null) return
         if (seekOverlayView?.isOverlayShowing() == true) return
 
@@ -1128,7 +1108,7 @@ class MyPlayerView @JvmOverloads constructor(
 
         if (!isForced && !shouldShowIndefinitely) return
 
-        showController(shouldShowIndefinitely)
+        showController(shouldShowIndefinitely, focusPlayPause)
     }
 
     private fun shouldShowControllerIndefinitely(): Boolean {
@@ -1151,7 +1131,7 @@ class MyPlayerView @JvmOverloads constructor(
         return false
     }
 
-    private fun showController(indefinitely: Boolean) {
+    private fun showController(indefinitely: Boolean, focusPlayPause: Boolean = true) {
         if (!useController()) return
         if (suppressControllerShowUntilFirstFrame && !hasRenderedFirstFrame) {
             AppLog.i("PlayerViewPerf", "controller show suppressed before first frame")
@@ -1160,7 +1140,7 @@ class MyPlayerView @JvmOverloads constructor(
 
         val controller = controller ?: ensureController("show") ?: return
         controller.setShowTimeoutMs(if (indefinitely) 0 else controllerShowTimeoutMs)
-        controller.show(focusPlayPause = true)
+        controller.show(focusPlayPause = focusPlayPause)
     }
 
     fun hideController() {
@@ -1171,6 +1151,16 @@ class MyPlayerView @JvmOverloads constructor(
 
     fun showController() {
         showController(shouldShowControllerIndefinitely())
+    }
+
+    /**
+     * 常驻显示控制栏并把焦点交给播放/暂停键（issue#168 播完推荐页收起后使用）。
+     * 宿主普遍关掉了 controllerAutoShow，[showController] 会走超时自动隐藏，
+     * 收页后用户还没碰到按键控制栏就没了、焦点落回播放器根——失效体验。
+     * 播完态（ENDED）本就该像官方播完页一样把控制栏留在屏上供遥控器操作。
+     */
+    fun showControllerIndefinitely(focusPlayPause: Boolean = true) {
+        showController(indefinitely = true, focusPlayPause = focusPlayPause)
     }
 
     fun isControllerFullyVisible(): Boolean = controller?.isFullyVisible() ?: false
@@ -1522,21 +1512,29 @@ class MyPlayerView @JvmOverloads constructor(
         }
     }
 
-    /** 样式对齐控制栏顶栏时钟（text_clock：px50 粗体白字黑影），位置同右上角，格式走系统默认。 */
+    /** 样式对齐控制栏顶栏时钟（text_clock：px50 粗体白字+胶囊底板），位置同右上角，格式走系统默认。 */
     private fun createAlwaysOnClock(): TextClock {
         val clock = TextClock(context).apply {
-            textSize = resources.getDimension(R.dimen.px50)
+            setTextSize(
+                android.util.TypedValue.COMPLEX_UNIT_PX,
+                resources.getDimension(R.dimen.px50)
+            )
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            setShadowLayer(7f, 0f, 0f, Color.BLACK)
+            // 胶囊底板（clock_pill_on_video）+ 内边距，与布局里各时钟同款；底板已给对比度不再加文字阴影
+            setBackgroundResource(R.drawable.clock_pill_on_video)
+            val padH = resources.getDimensionPixelSize(R.dimen.px28)
+            val padV = resources.getDimensionPixelSize(R.dimen.px8)
+            setPadding(padH, padV, padH, padV)
             visibility = GONE
         }
         addView(
             clock,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 gravity = Gravity.TOP or Gravity.END
-                topMargin = dp(10)
-                marginEnd = dp(25)
+                // 对齐 my_player_control_view.xml 顶栏时钟：top = px10 + px8 = px18，end = px30 + px20 = px50
+                topMargin = resources.getDimensionPixelSize(R.dimen.px18)
+                marginEnd = resources.getDimensionPixelSize(R.dimen.px50)
             }
         )
         restoreOverlayZOrder()
@@ -1676,15 +1674,20 @@ class MyPlayerView @JvmOverloads constructor(
                 onEpisodePanelRequestListener?.invoke()
                 return
             }
-            maybeShowController(true)
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
                 event.keyCode == KeyEvent.KEYCODE_ENTER
             ) {
+                // 确定键唤醒：show(focusPlayPause=true) post 落焦暂停（旧行为不变）
+                maybeShowController(true)
                 AppLog.d("DpadCenter", "calling togglePlayPauseFromKey code=${event.keyCode}")
                 controller?.togglePlayPauseFromKey()
                 // DOWN 已切换，标记吞掉对应 UP，防止 UP 触发 buttonPlay.performClick 二次切换
                 consumedOkKeyUp = true
             } else {
+                // 非确定键唤醒（下键等，issue#150）：显示不抢焦——show(focusPlayPause=true)
+                // 的 post 落焦会下一帧把 focusButtonByKeyDown 刚落的焦点抢回暂停按钮；
+                // focusPlayPause=false 后落焦全权交给 focusButtonByKeyDown（按设置落点）
+                maybeShowController(true, focusPlayPause = false)
                 AppLog.d("DpadCenter", "calling focusButtonByKeyDown code=${event.keyCode}")
                 controller?.focusButtonByKeyDown(event)
             }
@@ -2234,8 +2237,8 @@ class MyPlayerView @JvmOverloads constructor(
             MotionEvent.ACTION_UP -> {
                 if (!isDouyinDragging) return false
                 val deltaY = event.y - downTouchY
-                val shouldCommit = douyinDragHasTarget &&
-                    kotlin.math.abs(deltaY) >= height.coerceAtLeast(1) * douyinCommitThresholdRatio
+              val shouldCommit = douyinDragHasTarget &&
+                  kotlin.math.abs(deltaY) >= douyinCommitThresholdPx
                 val direction = douyinDragDirection
                 if (shouldCommit && direction != null) {
                     finishDouyinSwipe(direction)
@@ -2284,7 +2287,8 @@ class MyPlayerView @JvmOverloads constructor(
         douyinDragHasTarget = preview != null
         parent?.requestDisallowInterceptTouchEvent(true)
         hideController()
-        prepareDouyinPreview(direction, preview)
+        contentFrame?.animate()?.cancel()
+        dmkMaskHost?.animate()?.cancel()
     }
 
     private fun douyinPreview(direction: DouyinSwipeDirection): DouyinModePreview? {
@@ -2295,25 +2299,6 @@ class MyPlayerView @JvmOverloads constructor(
         }
     }
 
-    private fun prepareDouyinPreview(direction: DouyinSwipeDirection, preview: DouyinModePreview?) {
-        val layer = douyinPreviewLayer ?: return
-        layer.animate().cancel()
-        contentFrame?.animate()?.cancel()
-        dmkMaskHost?.animate()?.cancel()
-        val h = height.coerceAtLeast(1).toFloat()
-        douyinPendingTargetOffset = if (direction == DouyinSwipeDirection.Next) h else -h
-        douyinPreviewTitle?.text = preview?.title.orEmpty()
-        if (preview?.coverUrl?.isNotBlank() == true) {
-            douyinPreviewImage?.let { ImageLoader.loadVideoCover(it, preview.coverUrl) }
-        } else {
-            douyinPreviewImage?.setImageResource(R.drawable.default_video)
-        }
-        layer.translationY = douyinPendingTargetOffset
-        layer.alpha = if (preview == null) 0f else 1f
-        layer.visibility = if (preview == null) GONE else VISIBLE
-        restoreOverlayZOrder()
-    }
-
     private fun updateDouyinDrag(deltaY: Float) {
         val direction = douyinDragDirection ?: return
         val h = height.coerceAtLeast(1).toFloat()
@@ -2321,16 +2306,9 @@ class MyPlayerView @JvmOverloads constructor(
             DouyinSwipeDirection.Next -> deltaY.coerceAtMost(0f)
             DouyinSwipeDirection.Previous -> deltaY.coerceAtLeast(0f)
         }
-        val dragOffset = if (douyinDragHasTarget) {
-            signedDelta.coerceIn(-h, h)
-        } else {
-            (signedDelta * 0.18f).coerceIn(-h * 0.16f, h * 0.16f)
-        }
-        applyDouyinContentTranslation(dragOffset)
-        douyinPreviewLayer?.let { layer ->
-            layer.translationY = douyinPendingTargetOffset + dragOffset
-            layer.alpha = if (douyinDragHasTarget) 1f else 0f
-        }
+        // 无目标（队列头/尾或未建）也 1:1 跟手，松手必弹回=到头反馈；
+        // douyinDragHasTarget 只留给 UP 提交判定（红果/CCTV点播同款语义）
+        applyDouyinContentTranslation(signedDelta.coerceIn(-h, h))
     }
 
     private fun finishDouyinSwipe(direction: DouyinSwipeDirection) {
@@ -2340,7 +2318,6 @@ class MyPlayerView @JvmOverloads constructor(
         val exitOffset = if (direction == DouyinSwipeDirection.Next) -h else h
         animateDouyinLayers(
             contentOffset = exitOffset,
-            previewOffset = 0f,
             durationMs = douyinAnimationDurationMs
         ) {
             douyinGestureCommittedTransition = true
@@ -2366,9 +2343,7 @@ class MyPlayerView @JvmOverloads constructor(
         isDouyinDragging = false
         animateDouyinLayers(
             contentOffset = 0f,
-            previewOffset = douyinPendingTargetOffset,
-            durationMs = 180L,
-            useOvershoot = true
+            durationMs = douyinAnimationDurationMs
         ) {
             resetDouyinVisualState()
         }
@@ -2376,7 +2351,6 @@ class MyPlayerView @JvmOverloads constructor(
 
     fun startDouyinPageTransition(
         directionValue: Int,
-        targetPreview: DouyinModePreview? = null,
         onReady: () -> Unit
     ): Boolean {
         if (douyinGestureCommittedTransition) {
@@ -2387,12 +2361,10 @@ class MyPlayerView @JvmOverloads constructor(
         if (douyinTransitionRunning || isDouyinDragging) return false
         val direction = if (directionValue >= 0) DouyinSwipeDirection.Next else DouyinSwipeDirection.Previous
         douyinTransitionRunning = true
-        prepareDouyinPreview(direction, targetPreview ?: douyinPreview(direction))
         val h = height.coerceAtLeast(1).toFloat()
         val exitOffset = if (direction == DouyinSwipeDirection.Next) -h else h
         animateDouyinLayers(
             contentOffset = exitOffset,
-            previewOffset = 0f,
             durationMs = douyinAnimationDurationMs
         ) {
             onReady()
@@ -2428,63 +2400,29 @@ class MyPlayerView @JvmOverloads constructor(
         resetDouyinVisualState()
     }
 
-    fun showDouyinBoundaryBounce(directionValue: Int) {
-        if (douyinTransitionRunning || isDouyinDragging) return
-        val direction = if (directionValue >= 0) DouyinSwipeDirection.Next else DouyinSwipeDirection.Previous
-        val h = height.coerceAtLeast(1).toFloat()
-        val bounceOffset = h * 0.08f * if (direction == DouyinSwipeDirection.Next) -1f else 1f
-        applyDouyinContentTranslation(bounceOffset)
-        contentFrame?.animate()
-            ?.translationY(0f)
-            ?.setDuration(180L)
-            ?.setInterpolator(OvershootInterpolator(0.7f))
-            ?.start()
-        dmkMaskHost?.animate()
-            ?.translationY(0f)
-            ?.setDuration(180L)
-            ?.setInterpolator(OvershootInterpolator(0.7f))
-            ?.start()
-    }
-
+    /** 画面层（内容+弹幕）位移动画：飞出/弹回共用，Decelerate 插值。 */
     private fun animateDouyinLayers(
         contentOffset: Float,
-        previewOffset: Float,
         durationMs: Long,
-        useOvershoot: Boolean = false,
         onEnd: () -> Unit
     ) {
-        val interpolator = if (useOvershoot) OvershootInterpolator(0.7f) else DecelerateInterpolator()
-        var remaining = 2
-        fun markEnd() {
-            remaining--
-            if (remaining <= 0) onEnd()
+        val interpolator = DecelerateInterpolator()
+        // 结束计数 = 实际动画器数量（删预览层后曾误保持 remaining=2，飞出动画
+        // 结束后计数到不了 0，切视频 onEnd 永不执行——滑动无反应的根因）
+        val animators = listOfNotNull(contentFrame?.animate(), dmkMaskHost?.animate())
+        if (animators.isEmpty()) {
+            onEnd()
+            return
         }
-        val contentAnimator = contentFrame?.animate()
-        val maskAnimator = dmkMaskHost?.animate()
-        if (contentAnimator == null && maskAnimator == null) {
-            remaining--
-        } else {
-            contentAnimator?.translationY(contentOffset)
-                ?.setDuration(durationMs)
-                ?.setInterpolator(interpolator)
-                ?.withEndAction { markEnd() }
-                ?.start()
-            maskAnimator?.translationY(contentOffset)
-                ?.setDuration(durationMs)
-                ?.setInterpolator(interpolator)
-                ?.start()
-            if (contentAnimator == null) markEnd()
-        }
-        val layer = douyinPreviewLayer
-        if (layer == null) {
-            markEnd()
-        } else {
-            layer.animate()
-                .translationY(previewOffset)
-                .alpha(1f)
+        var remaining = animators.size
+        animators.forEach { animator ->
+            animator.translationY(contentOffset)
                 .setDuration(durationMs)
                 .setInterpolator(interpolator)
-                .withEndAction { markEnd() }
+                .withEndAction {
+                    remaining--
+                    if (remaining <= 0) onEnd()
+                }
                 .start()
         }
     }
@@ -2496,18 +2434,128 @@ class MyPlayerView @JvmOverloads constructor(
 
     private fun resetDouyinVisualState() {
         parent?.requestDisallowInterceptTouchEvent(false)
-        douyinPreviewLayer?.animate()?.cancel()
         contentFrame?.animate()?.cancel()
         dmkMaskHost?.animate()?.cancel()
         applyDouyinContentTranslation(0f)
-        douyinPreviewLayer?.visibility = GONE
-        douyinPreviewLayer?.alpha = 0f
-        douyinPreviewLayer?.translationY = 0f
         douyinDragDirection = null
         douyinDragHasTarget = false
         douyinTouchStartedInInteractiveArea = false
-        douyinPendingTargetOffset = 0f
         douyinFirstFrameWaitRegistered = false
+    }
+
+    // ==================== 评论面板分屏（issue#150 建议）====================
+    // 打开评论面板时视频缩小为左侧垂直居中的 16:9 小窗，评论面板（独立 Dialog Window）
+    // 从右缘划入，两侧拼成分屏。布局切换一步到位（AspectRatioFrameLayout FIT 等比、
+    // 弹幕 viewport 重建、控制栏溢出收纳全自动跟随），过渡用 pivot 左上角的 scale+
+    // translation 变换呈现「全屏↔小窗」：不能逐帧改 LayoutParams 做动画——每帧
+    // requestLayout 会让弹幕 viewport 每帧重建、控制栏每帧重排收纳，弹幕抖动不可接受。
+
+    fun isCommentSplitscreenActive(): Boolean = commentSplitscreenActive
+
+    /**
+     * 分屏激活时输出视频小窗在父容器中的 frame（布局已是小窗真实位置，动画只是
+     * 视觉变换），供 Activity 根层的字幕/进度条等兄弟浮层钳位到视频区域。返回 false=未分屏。
+     */
+    fun commentSplitscreenVideoFrame(out: Rect): Boolean {
+        if (!commentSplitscreenActive || width <= 0) return false
+        out.set(left, top, left + width, top + height)
+        return true
+    }
+
+    fun enterCommentSplitscreen() {
+        if (commentSplitscreenActive || width <= 0 || height <= 0) return
+        val host = parent as? ViewGroup ?: return
+        val fullW = width
+        val fullH = height
+        val smallW = (fullW * COMMENT_SPLITSCREEN_WIDTH_RATIO).toInt().coerceAtLeast(1)
+        val smallH = (smallW * 9f / 16f).toInt().coerceAtLeast(1)
+        val offsetY = (fullH - smallH) / 2
+        commentSplitscreenActive = true
+        // 上一次退出动画可能仍在跑（快速关面板再开），先停掉避免它把下面的呈现变换拉向全屏
+        animate().cancel()
+        // 1) 布局切到小窗并同步 layout（防闪一帧中间态），子树（弹幕/控制栏/蒙版）同步重排
+        applyCommentSplitscreenLayout(host, smallW, smallH, offsetY)
+        // 2) 变换呈现旧全屏视觉：pivot 固定左上，放大 small→full 并平移回原位
+        pivotX = 0f
+        pivotY = 0f
+        scaleX = fullW.toFloat() / smallW
+        scaleY = fullH.toFloat() / smallH
+        translationY = -offsetY.toFloat()
+        // 3) 动画回到单位变换 = 小窗真实位置；结束清干净变换与 pivot
+        animateCommentSplitscreenTransform()
+    }
+
+    fun exitCommentSplitscreen() {
+        if (!commentSplitscreenActive) return
+        commentSplitscreenActive = false
+        animate().cancel()
+        val host = parent as? ViewGroup
+        val smallW = width
+        val smallH = height
+        if (host == null || smallW <= 0 || smallH <= 0 || host.width <= 0 || host.height <= 0) {
+            resetCommentSplitscreenTransform()
+            return
+        }
+        val fullW = host.width
+        val fullH = host.height
+        val offsetY = (fullH - smallH) / 2
+        // 1) 布局先切回全屏（恢复 match_parent 原语义）并同步 layout，随后立刻用
+        //    变换呈现旧小窗视觉，避免跳变
+        applyCommentSplitscreenLayout(
+            host,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            0
+        )
+        pivotX = 0f
+        pivotY = 0f
+        scaleX = smallW.toFloat() / fullW
+        scaleY = smallH.toFloat() / fullH
+        translationY = offsetY.toFloat()
+        // 2) 动画放大回全屏
+        animateCommentSplitscreenTransform()
+    }
+
+    /** 改 LayoutParams 到目标 frame 并同步 layout（系统后续 layout pass 结果一致，稳定）。 */
+    private fun applyCommentSplitscreenLayout(host: ViewGroup, w: Int, h: Int, offsetY: Int) {
+        val lp = layoutParams as? FrameLayout.LayoutParams ?: FrameLayout.LayoutParams(w, h)
+        lp.width = w
+        lp.height = h
+        if (w == ViewGroup.LayoutParams.MATCH_PARENT && h == ViewGroup.LayoutParams.MATCH_PARENT) {
+            // 恢复 fragment_video_player.xml 原始形态：无 gravity（默认左上、撑满父容器）
+            lp.gravity = Gravity.NO_GRAVITY
+        } else {
+            lp.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        }
+        layoutParams = lp
+        val resolvedW = if (w == ViewGroup.LayoutParams.MATCH_PARENT) host.width else w
+        val resolvedH = if (h == ViewGroup.LayoutParams.MATCH_PARENT) host.height else h
+        layout(0, offsetY, resolvedW, offsetY + resolvedH)
+    }
+
+    private fun animateCommentSplitscreenTransform() {
+        animate().cancel()
+        animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .translationY(0f)
+            .setDuration(COMMENT_SPLITSCREEN_ANIM_DURATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                resetCommentSplitscreenTransform()
+            }
+            .start()
+    }
+
+    /** 清掉分屏过渡用的变换（scale/translation/pivot 归位，视觉回到布局真实 frame）。 */
+    private fun resetCommentSplitscreenTransform() {
+        animate().cancel()
+        pivotX = width / 2f
+        pivotY = height / 2f
+        scaleX = 1f
+        scaleY = 1f
+        translationX = 0f
+        translationY = 0f
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -2735,6 +2783,15 @@ class MyPlayerView @JvmOverloads constructor(
             settingView?.setCurrentSpeed(player?.playbackParameters?.speed ?: 1f)
             controller?.rememberCurrentFocusTarget()
         }
+        if (!show) {
+            // 必须先恢复控制条显示再关面板：焦点恢复（面板 onHideAnimationStart）
+            // 要求控制条可见可落焦。且不能走 restoreControllerAfterGesture——其
+            // show(focusPlayPause=true) 会 post 把焦点抢给播放按钮，覆盖面板关闭
+            // 前刚恢复到原按钮的焦点（issue#140 两段跳变的真正机制），这里显示
+            // 时 focusPlayPause=false，焦点交给 hideStart 回调一次性恢复。
+            showController(indefinitely = true, focusPlayPause = false)
+            controller?.resetHideCallbacks()
+        }
         settingView?.showHide(show)
         if (!show) {
             // 关闭设置面板不是 seek：此处没有 player.seekTo()，不能按 forceSeek 通知引擎重建场景。
@@ -2742,7 +2799,6 @@ class MyPlayerView @JvmOverloads constructor(
             // 会被引擎误判为"位置回退"→ 清空防重放历史 → 最近一个滚动窗口的弹幕整体重放
             // （用户视角："弹幕滚完又出现一遍"）。设置变更由 updateConfig 路径自行处理，
             // 位置同步由 positionProvider 自动跟随，这里无需任何弹幕同步。
-            restoreControllerAfterGesture(showIndefinitely = true)
         }
     }
 
@@ -2862,7 +2918,6 @@ class MyPlayerView @JvmOverloads constructor(
         findViewById<View>(R.id.super_chat_host)?.bringToFront()
         findViewById<View>(R.id.interaction_view)?.bringToFront()
         pauseIndicatorView?.bringToFront()
-        douyinPreviewLayer?.bringToFront()
         controllerLayer?.bringToFront()
         alwaysOnClockView?.bringToFront()
         resumeHintView?.bringToFront()
@@ -2874,7 +2929,6 @@ class MyPlayerView @JvmOverloads constructor(
             findViewById<View>(R.id.super_chat_host)?.translationZ = 1.5f
             findViewById<View>(R.id.interaction_view)?.translationZ = 2f
             pauseIndicatorView?.translationZ = 3f
-            douyinPreviewLayer?.translationZ = 4f
             controllerLayer?.translationZ = 5f
             // 常显时钟：控制栏层之上（控制栏可见时本就避让）、提示条/seek 层之下
             alwaysOnClockView?.translationZ = 5.5f
@@ -2892,6 +2946,7 @@ class MyPlayerView @JvmOverloads constructor(
         qualitySwitchingTargetName = null
         hintView.getChildAt(1)?.visibility = VISIBLE
         hintView.isClickable = true
+        activeResumeHintText = text
         resumeHintPositionText?.text = text
         updateResumeHintPosition(animate = false)
         hintView.animate().cancel()
@@ -2901,6 +2956,10 @@ class MyPlayerView @JvmOverloads constructor(
     }
 
     fun hideResumeHint() {
+        activeResumeHintText = null
+        // 画质切换提示正在展示时只撤续播状态、不碰视图：
+        // 两提示复用同一容器，直接 GONE 会把「正在为您切换到XX」一起藏掉
+        if (qualitySwitchingHideRunnable != null) return
         resumeHintView?.let { view ->
             view.animate().cancel()
             view.visibility = GONE
@@ -2962,6 +3021,15 @@ class MyPlayerView @JvmOverloads constructor(
     }
 
     private fun restoreResumeHintStructureAndHide() {
+        // 收起前先清掉自身引用，否则 hideResumeHint() 的画质提示守卫会把这次收起拦掉（与 cancelQualitySwitchingHint 同款）
+        qualitySwitchingHideRunnable = null
+        val pendingResumeText = activeResumeHintText
+        if (pendingResumeText != null) {
+            // 续播提示在画质切换展示期间被覆盖（文案/动作区被换）：其 3s 窗口由
+            // VideoPlayerResumeHintController 独立计时尚未走完，收尾时恢复显示剩余窗口
+            showResumeHint(pendingResumeText)
+            return
+        }
         resumeHintView?.let { hint ->
             hint.getChildAt(1)?.visibility = VISIBLE
             hint.isClickable = true
@@ -3058,9 +3126,9 @@ class MyPlayerView @JvmOverloads constructor(
         controller?.showHideMirrorButton(show)
     }
 
-    fun showHideNextPrevious(show: Boolean) {
-        pendingNextPreviousVisible = show
-        controller?.showHideNextPrevious(show)
+    fun showHideNextPrevious(previousShow: Boolean, nextShow: Boolean) {
+        pendingNextPreviousVisible = previousShow to nextShow
+        controller?.showHideNextPrevious(previousShow, nextShow)
     }
 
     fun showHideFfRe(show: Boolean) {
@@ -3588,6 +3656,18 @@ class MyPlayerView @JvmOverloads constructor(
         updateVideoFrameRateStrategy(enabled)
     }
 
+    fun isDanmakuEnabled(): Boolean = settingView?.getDmEnable() ?: true
+
+    /** 快捷键：合并重复弹幕开关，走面板同款链路（写盘+syncDanmakuSettings）。 */
+    fun toggleDmMergeDuplicate() {
+        settingView?.dmMergeDuplicateClick()
+    }
+
+    /** 快捷键：智能屏蔽开关，走面板同款链路（写盘+防挡控制器，镜像开启时自动拒绝）。 */
+    fun toggleDmSmartShield() {
+        settingView?.dmSmartShieldClick()
+    }
+
     fun pauseDanmaku() {
         activeDanmakuController()?.pause()
     }
@@ -3778,7 +3858,7 @@ class MyPlayerView @JvmOverloads constructor(
             enabled = settingView?.getDmEnable() ?: true,
             alpha = settingView?.getDmAlpha() ?: 1f,
             textSize = settingView?.getDmTextScaleParam() ?: 40,
-            speed = settingView?.getDmSpeedParam() ?: 4,
+            speed = settingView?.getDmSpeedParam() ?: 4f,
             screenArea = settingView?.getScreenPartParam() ?: 3,
             allowTop = settingView?.getDmAllowTop() ?: true,
             allowBottom = settingView?.getDmAllowBottom() ?: true,

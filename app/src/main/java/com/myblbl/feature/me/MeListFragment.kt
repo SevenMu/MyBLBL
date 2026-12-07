@@ -351,6 +351,16 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
                         // 屏蔽焦点（tab 上按 DOWN 无反应）。BLOCK 的生命周期收敛为
                         // 加载窗口，此处所有路径必经，统一解锁。
                         binding.recyclerView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                        // 历史翻页开关同款兜底：loadData() 对首页刷新先置 false，正常
+                        // 由首帧/落地回调恢复，但 ViewModel 签名去重跳过时 StateFlow 不
+                        // 重发、UI 收不到补偿点（如 2 秒内两次刷新、第二次 payload 全同），
+                        // 开关永久锁死、触底加载全被守卫挡死——列表卡在 20 个。loading
+                        // 回落是所有分支（正常/跳过/失败）必经之路，在此统一恢复。
+                        if (type == TYPE_HISTORY && currentPage <= 1 &&
+                            (historyAdapter?.contentCount() ?: 0) > 0
+                        ) {
+                            allowHistoryLoadMore = true
+                        }
                     }
                     val hasData = hasContentItems()
                     binding.progressBar.visibility = if (loading && !hasData) View.VISIBLE else View.GONE
@@ -778,6 +788,12 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
             TYPE_HISTORY -> {
                 // 重复 payload 被跳过：静默刷新若已应用/无 diff，标志到此为止，别劫持下次正常刷新
                 pendingSilentHistoryRefresh = false
+                // 本次刷新没走 FirstScreenRenderer（onFirstFrame/追加回调都不会执行），
+                // loadData() 开头置 false 的翻页开关必须在此恢复，否则列表永久锁死在
+                // 当前页数，触底加载入口全被守卫挡死（issue#131 偶发只显示 20 个）
+                if ((historyAdapter?.contentCount() ?: 0) > 0) {
+                    allowHistoryLoadMore = true
+                }
                 if (pendingHistoryScrollToTop) {
                     pendingHistoryScrollToTop = false
                     scrollHistoryListToTopAfterRefresh()
@@ -1304,6 +1320,16 @@ class MeListFragment : BaseFragment<FragmentMeTabListBinding>(), MeTabPage, com.
     override fun onDestroyView() {
         tvFocusController?.release()
         tvFocusController = null
+        binding.recyclerView.adapter = null
+        binding.recyclerView.layoutManager = null
+        binding.recyclerContinuation.adapter = null
+        binding.recyclerContinuation.layoutManager = null
+        historyAdapter?.clear()
+        historyAdapter = null
+        videoAdapter?.clear()
+        videoAdapter = null
+        continuationAdapter = null
+        swipeRefreshLayout = null
         super.onDestroyView()
     }
 

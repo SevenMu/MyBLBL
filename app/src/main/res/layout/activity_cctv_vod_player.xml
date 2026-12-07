@@ -35,8 +35,11 @@
         android:background="@android:color/black"
         android:visibility="gone" />
 
-    <ProgressBar
+    <!-- 加载圈：B 站同款 load_data.gif（onCreate 挂帧动画；裸 ProgressBar 的 indeterminate
+         走 ObjectAnimator，电视 ROM 动画缩放=0 时圈静止不转） -->
+    <androidx.appcompat.widget.AppCompatImageView
         android:id="@+id/loading"
+        android:contentDescription="@string/loading"
         android:layout_width="@dimen/px80"
         android:layout_height="@dimen/px80"
         android:layout_gravity="center"
@@ -84,8 +87,11 @@
         android:layout_gravity="end|top"
         android:layout_marginTop="@dimen/px18"
         android:layout_marginEnd="@dimen/px50"
-        android:shadowColor="@color/black"
-        android:shadowRadius="7"
+        android:background="@drawable/clock_pill_on_video"
+        android:paddingStart="@dimen/px28"
+        android:paddingEnd="@dimen/px28"
+        android:paddingTop="@dimen/px8"
+        android:paddingBottom="@dimen/px8"
         android:textColor="@color/white"
         android:textSize="@dimen/px50"
         android:textStyle="bold"
@@ -125,8 +131,11 @@
             android:layout_gravity="end|top"
             android:layout_marginTop="@dimen/px8"
             android:layout_marginEnd="@dimen/px20"
-            android:shadowColor="@color/black"
-            android:shadowRadius="7"
+            android:background="@drawable/clock_pill_on_video"
+            android:paddingStart="@dimen/px28"
+            android:paddingEnd="@dimen/px28"
+            android:paddingTop="@dimen/px8"
+            android:paddingBottom="@dimen/px8"
             android:textColor="@color/white"
             android:textSize="@dimen/px50"
             android:textStyle="bold" />
@@ -200,7 +209,7 @@
                 android:layout_marginStart="@dimen/px20"
                 android:background="@drawable/cell_background"
                 android:clickable="true"
-                android:contentDescription="@string/cctv_quality"
+                android:contentDescription="@string/video_quality"
                 android:focusable="true"
                 android:padding="@dimen/px23"
                 android:src="@drawable/ic_player_setting" />

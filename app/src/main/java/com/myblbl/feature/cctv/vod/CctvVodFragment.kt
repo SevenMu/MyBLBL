@@ -1,5 +1,7 @@
 package com.myblbl.feature.cctv.vod
 
+import com.myblbl.core.ui.video.resolveThemedTextColor
+
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.util.TypedValue
@@ -168,7 +170,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
 
     private fun updateSearchButton() {
         binding.buttonSearch.text = if (searchQuery.isBlank()) {
-            getString(R.string.cctv_vod_search)
+            getString(R.string.search)
         } else {
             getString(R.string.cctv_vod_search_keyword_format, searchQuery)
         }
@@ -189,7 +191,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         reload()
     }
 
-    /** 重选本 tab / 菜单键：回顶并聚焦第一张卡片（与分区页一致的刷新语义）。 */
+    /** 侧栏重选本 tab = 重拉当前数据源；菜单键 = 回顶并聚焦第一张卡片。 */
     override fun initObserver() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -197,7 +199,8 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
                     if (isHidden) return@collectLatest
                     when (event) {
                         is MainNavigationViewModel.Event.MainTabReselected ->
-                            if (event.index == TAB_INDEX) scrollToTopAndFocus()
+                            // 侧栏重选 = 重拉当前数据源（reload 自带回顶不聚焦，不抢侧栏焦点）
+                            if (event.index == TAB_INDEX) reload()
                         MainNavigationViewModel.Event.MenuPressed -> scrollToTopAndFocus()
                         else -> Unit
                     }
@@ -252,7 +255,8 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
             onNavigateUp = { focusFilterRow() },
             // 只有两个 tab，左右越界一律消费，避免焦点被几何搜索送去别处
             onEdgeLeft = { true },
-            onEdgeRight = { true }
+            onEdgeRight = { true },
+            autoSwitchOnFocus = true
         )
     }
 
@@ -306,9 +310,9 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
         val specs = listOf(
             FilterSpec(R.string.cctv_vod_filter_genre, CctvVodFilters.GENRES,
                 { filterGenre }, { filterGenre = it }),
-            FilterSpec(R.string.cctv_vod_filter_area, CctvVodFilters.AREAS,
+            FilterSpec(R.string.filter_area, CctvVodFilters.AREAS,
                 { filterArea }, { filterArea = it }),
-            FilterSpec(R.string.cctv_vod_filter_year, CctvVodFilters.years(today),
+            FilterSpec(R.string.filter_year, CctvVodFilters.years(today),
                 { filterYear }, { filterYear = it }),
             FilterSpec(R.string.cctv_vod_filter_letter, CctvVodFilters.LETTERS,
                 { filterLetter }, { filterLetter = it })
@@ -354,7 +358,7 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
 
     private fun chipTextColors(): ColorStateList {
         val context = requireContext()
-        val accent = ContextCompat.getColor(context, R.color.colorAccent)
+        val accent = resolveThemedTextColor(context, androidx.appcompat.R.attr.colorAccent, 0xFFBB86FC.toInt())
         val primary = resolveThemeColor(android.R.attr.textColorPrimary)
         val secondary = resolveThemeColor(android.R.attr.textColorSecondary)
         return ColorStateList(
@@ -392,8 +396,8 @@ class CctvVodFragment : BaseFragment<FragmentCctvVodBinding>(),
     private fun updateFilterLabels() {
         val labels = listOf(
             getString(R.string.cctv_vod_filter_genre) to filterGenre,
-            getString(R.string.cctv_vod_filter_area) to filterArea,
-            getString(R.string.cctv_vod_filter_year) to filterYear,
+            getString(R.string.filter_area) to filterArea,
+            getString(R.string.filter_year) to filterYear,
             getString(R.string.cctv_vod_filter_letter) to filterLetter
         )
         labels.forEachIndexed { index, (label, value) ->

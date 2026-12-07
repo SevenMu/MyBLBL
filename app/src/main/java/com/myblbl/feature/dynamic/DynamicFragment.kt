@@ -28,6 +28,7 @@ import android.os.SystemClock
 import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.common.log.PagePerfLogger
 import com.myblbl.ui.fragment.main.MainTabFocusTarget
+import com.myblbl.feature.detail.UserSpaceFragment
 import com.myblbl.feature.settings.SignInFragment
 import com.myblbl.ui.activity.MainActivity
 import com.myblbl.core.ui.layout.WrapContentGridLayoutManager
@@ -112,6 +113,7 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private fun setupUpList() {
         upAdapter = DynamicUpAdapter(
             onItemClick = { up -> onUpClick(up) },
+            onItemLongClick = { up -> onUpLongClick(up) },
             onItemFocused = {
                 if (!pendingVideoFocusRestoreOnResume) {
                     preferredContentFocusTarget = ContentFocusTarget.LEFT_UP_LIST
@@ -200,6 +202,16 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         viewModel.selectUp(currentUpId.toString(), pageSize, forceRefresh = wasSelected)
     }
 
+    /**
+     * 长按 UP 条目打开其空间页（issue#158）。点击（短按 OK）保持官网同款的筛选动态
+     * 语义不变；返回时焦点由 MainActivity 的弹出锚点恢复到长按的那一条。
+     */
+    private fun onUpLongClick(up: FollowingModel) {
+        if (up.mid > 0L) {
+            openInHostContainer(UserSpaceFragment.newInstance(up.mid))
+        }
+    }
+
     private fun onVideoClick(video: VideoModel) {
         preferredContentFocusTarget = ContentFocusTarget.RIGHT_VIDEO_LIST
         pendingVideoFocusRestoreOnResume = true
@@ -238,6 +250,13 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
             scheduleVideoFocusRestore()
         }
         if (sessionGateway.isLoggedIn() != wasLoggedInOnPause) {
+            currentUpId = 0L
+            loadData()
+            return
+        }
+        // 设置里切换了 UP 主排序（issue#142）：回到动态页按新顺序整体重拉并回到「全部动态」
+        if (viewModel.hasUpSortChanged()) {
+            AppLog.i(TAG, "DYN D9 up sort changed, reload following")
             currentUpId = 0L
             loadData()
         }
@@ -459,8 +478,10 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
                             if (event.index == 2) {
                                 currentOpenStartMs = PagePerfLogger.now()
                                 PagePerfLogger.markNow("Dynamic", "tab_reselected")
-                                currentUpId = 0L
-                                loadData()
+                                // 侧栏重选 = 刷新当前 UP 列表，与 MENU 键同款强制路径；
+                                // 不能走 loadData()（不带 forceRefresh 会被防重拦截静默不联网）
+                                swipeRefreshLayout?.isRefreshing = true
+                                refreshCurrentVideoList()
                             }
 
                         MainNavigationViewModel.Event.MenuPressed -> {
@@ -482,9 +503,19 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 appEventHub.events.collectLatest { event ->
-                    if (event == AppEventHub.Event.UserSessionChanged) {
-                        currentUpId = 0L
-                        loadData()
+                    when (event) {
+                        AppEventHub.Event.UserSessionChanged -> {
+                            currentUpId = 0L
+                            loadData()
+                        }
+                        // 设置页改了 UP 主排序（issue#142）：设置页覆盖在动态页上方时不触发底层 onResume，
+                        // 直接按新顺序重拉关注列表（绕过 loadData 的 1s 去重）
+                        AppEventHub.Event.DynamicUpSortChanged -> {
+                            AppLog.i(TAG, "DYN D9 up sort changed(event), reload following")
+                            currentUpId = 0L
+                            viewModel.loadFollowingList()
+                        }
+                        else -> Unit
                     }
                 }
             }
@@ -566,6 +597,14 @@ class DynamicFragment : BaseFragment<FragmentDynamicBinding>(), MainTabFocusTarg
     private fun scheduleVideoFocusRestore(retries: Int = 16) {
         binding.recyclerViewRight.post {
             if (!isAdded || view == null) {
+                return@post
+            }
+            // 「详情页优先」路由下点卡进的是 overlay：播放器返回时本页仍被 hide() 盖住
+            // （hide 不改生命周期，onResume 照常触发），此时恢复焦点只会把焦点拽进不可见
+            // 列表、反复抢走详情页焦点（issue#131）。被盖住就不恢复，回到本页时由
+            // MainActivity 的 overlay 弹出锚点恢复接管。
+            if (isHidden) {
+                pendingVideoFocusRestoreOnResume = false
                 return@post
             }
             val currentFocus = activity?.currentFocus

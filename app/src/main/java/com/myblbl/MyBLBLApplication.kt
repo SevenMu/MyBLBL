@@ -1,13 +1,16 @@
 package com.myblbl
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.SystemClock
 import com.myblbl.core.common.cache.FileCacheManager
+import com.myblbl.core.common.cache.GlobalCacheBudget
 import com.myblbl.core.common.log.AppLog
 import com.myblbl.core.common.media.VideoCodecSupport
 import com.myblbl.core.common.settings.AppSettingsDataStore
 import com.myblbl.core.common.update.ApkUpdater
 import com.myblbl.core.lifecycle.AppBackgroundMonitor
+import com.myblbl.core.ui.base.BaseListFragment
 import com.myblbl.core.ui.image.ImageLoader
 import com.myblbl.di.appModules
 import com.myblbl.feature.home.RecommendFeedRepository
@@ -183,11 +186,23 @@ class MyBLBLApplication : Application() {
 
     private fun cleanupLegacyDanmakuEngineSetting() {
         KoinPlatform.getKoin().get<AppSettingsDataStore>()
-            .removeAsync(LEGACY_KEY_DANMAKU_LITE_ENGINE)
+            .removeBlocking(LEGACY_KEY_DANMAKU_LITE_ENGINE)
     }
 
     private fun initFileCache() {
         FileCacheManager.init()
+        // 冷启动兜底：三受管缓存目录（BBLLCache/播放器媒体缓存/红果解密流）注册进
+        // 全局总账并延迟收敛一次——写入侧触发点只在下次写入时生效，存量的
+        // 跨目录超限（如新增受管目录后的首次启动）靠这里压回上限内。
+        GlobalCacheBudget.register(com.myblbl.feature.hongguo.HongguoMediaCache.dir(this))
+        GlobalCacheBudget.register(com.myblbl.feature.player.cache.PlayerMediaCache.getCacheDir(this))
+        Thread {
+            Thread.sleep(5_000L)
+            GlobalCacheBudget.enforce()
+        }.apply {
+            isDaemon = true
+            name = "cache-budget-boot"
+        }.start()
     }
     
     private fun initKoin() {
@@ -263,8 +278,17 @@ class MyBLBLApplication : Application() {
         }
     }
 
+    @Suppress("DEPRECATION") // API 34+ 弃用细粒度档位，但需兼容低版本 Android TV 的低内存回调
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
+        // 低内存压力（前台 RUNNING_CRITICAL）或后台中度/完全回收（MODERATE+）时清掉跨页
+        // 共享的 ViewHolder 池（每个缓存的视频卡 holder 都挂着封面 Bitmap）。选这两个
+        // 阈值而非 UI_HIDDEN，避免刚切后台马上清池、回前台时列表闪重建
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        ) {
+            BaseListFragment.clearSharedVideoPool()
+        }
         when {
             level >= 80 -> { // TRIM_MEMORY_COMPLETE
                 ImageLoader.clearMemory(this)

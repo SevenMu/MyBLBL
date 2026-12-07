@@ -17,12 +17,6 @@ object BiliApi {
     private const val TAG = "BiliApi"
     private const val SOURCE_APP_FEED = "APP_FEED"
 
-    /** region/feed/rcmd：内容池暂时没有更多内容。 */
-    private const val REGION_FEED_NO_MORE_CODE = 62013
-
-    /** region/feed/rcmd：每屏请求条数（与网页版一致）。 */
-    private const val REGION_FEED_REQUEST_CNT = 15
-
     data class RecommendPageResult(
         val items: List<VideoModel>,
         val rawCount: Int,
@@ -259,68 +253,81 @@ object BiliApi {
     }
 
     /**
-     * 分区 feed 推荐流（网页版分区页同款 x/web-interface/region/feed/rcmd，带 WBI 签名）。
-     *
-     * [fromRegion] 即分区 cid（与分类页 rid 同值）；[displayId] 递增翻页，
-     * 每屏返回 requestCnt 条且无重复；62013 = 内容池暂时没有更多（返回空列表而非报错）。
-     * 响应 data.archives 中 UP 主字段为 author（owner 的同义别名），VideoModel.fromJson 已兼容。
-     *
-     * WBI keys 尚未拉取时 signedWbiUrl 自动退化为无签名请求（该接口裸请求亦可用），
-     * 签名与 dm_* 反爬参数仅用于对齐网页端行为、降低风控概率。
+     * 官网频道页推荐流（x/web-interface/region/feed/rcmd，WBI 签名）——与官网 /c/{route}/
+     * 分区页同源。from_region 传频道新体系 tid（1001~1031，如动画=1005，见 CategoryTabPrefs），
+     * display_id 是刷新序号而非页码（从 2 起，传 1 返回 62013「暂时没有更多内容了」），
+     * 每批 request_cnt 条（官网同款 15）。返回 data.archives 精简结构：author 而非 owner、
+     * stat 只含 view/like/danmaku，与 VideoModel.fromJson 的完整 archive 结构不兼容，走专属解析。
      */
-    suspend fun regionFeedRcmd(
-        fromRegion: Int,
-        displayId: Int,
-        requestCnt: Int = REGION_FEED_REQUEST_CNT
-    ): List<VideoModel> {
+    suspend fun regionFeedRcmd(fromRegion: Int, displayId: Int, requestCnt: Int = 15): List<VideoModel> {
+        val t0 = SystemClock.elapsedRealtime()
+        if (NetworkManager.areWbiKeysStale()) {
+            NetworkManager.ensureWbiKeys()
+        }
         val url = BiliClient.signedWbiUrl(
             path = "x/web-interface/region/feed/rcmd",
             params = mapOf(
-                "display_id" to displayId.coerceAtLeast(1).toString(),
-                "request_cnt" to requestCnt.toString(),
-                "from_region" to fromRegion.toString(),
+                "from_region" to fromRegion.coerceAtLeast(1).toString(),
+                "request_cnt" to requestCnt.coerceIn(1, 50).toString(),
+                // display_id 从 2 起：传 1 返回 62013「暂时没有更多内容了」（官网首屏=2，MuMu 实测）
+                "display_id" to displayId.coerceAtLeast(2).toString(),
                 "device" to "web",
-                "plat" to "30",
-                "web_location" to "333.40138"
+                "plat" to "30"
             )
         )
-        val json = BiliClient.getJson(url)
-        if (json.optInt("code", -1) == REGION_FEED_NO_MORE_CODE) {
-            AppLog.i(TAG, "regionFeedRcmd no more content fromRegion=$fromRegion displayId=$displayId")
+        AppLog.i(
+            TAG,
+            "regionFeedRcmd request from_region=$fromRegion display_id=$displayId cnt=$requestCnt url=$url"
+        )
+        val json = BiliClient.getJson(url, mapOf("Referer" to "https://www.bilibili.com/"))
+        val t1 = SystemClock.elapsedRealtime()
+        AppLog.i(
+            TAG,
+            "regionFeedRcmd response code=${json.optInt("code", -1)} msg=${json.optString("message", "")} net=${t1 - t0}ms"
+        )
+        BiliClient.checkResponse(json, "regionFeedRcmd")
+        val archives = json.optJSONObject("data")?.optJSONArray("archives")
+        if (archives == null) {
+            AppLog.w(TAG, "regionFeedRcmd archives is null, raw=${json.toString().take(200)}")
             return emptyList()
         }
-        BiliClient.checkResponse(json, "regionFeedRcmd")
-        val data = json.optJSONObject("data") ?: return emptyList()
-        val list = data.optJSONArray("archives") ?: return emptyList()
-        return (0 until list.length()).mapNotNull { idx ->
-            runCatching { VideoModel.fromJson(list.getJSONObject(idx)) }
+        val result = (0 until archives.length()).mapNotNull { idx ->
+            runCatching { parseRegionFeedItem(archives.getJSONObject(idx)) }
                 .onFailure { AppLog.w(TAG, "regionFeedRcmd parse item failed: ${it.message}") }
                 .getOrNull()
         }
+        AppLog.i(TAG, "regionFeedRcmd total=${SystemClock.elapsedRealtime() - t0}ms raw=${archives.length()} result=${result.size}")
+        return result
     }
 
-    /**
-     * 剧集排行榜（bilibili-API-collect docs/bangumi/season_index.md"获取剧集排行榜"）：
-     * pgc/season/rank/list，仅需 season_type 参数，实测匿名可访问、无 WBI 签名要求。
-     *
-     * [seasonType]：番剧=1 电影=2 纪录片=3 国创=4 电视剧=5 综艺=7（六类实测均
-     * 有效，各返回 99~100 条）。条目为 season 级（无 aid/bvid/时长），经
-     * VideoModel.fromPgcSeasonJson 映射后由 sid/redirectUrl 派生剧集播放身份。
-     */
-    suspend fun pgcSeasonRank(seasonType: Int): List<VideoModel> {
-        val url = BiliClient.buildUrl(
-            path = "pgc/season/rank/list",
-            params = mapOf("season_type" to seasonType.toString())
+    /** 频道推荐流条目 → VideoModel。只认 goto=av 的视频卡片，aid 缺失丢弃。 */
+    private fun parseRegionFeedItem(obj: JSONObject): VideoModel? {
+        if (obj.optString("goto", "av") != "av") return null
+        val aid = obj.optLong("aid", 0)
+        if (aid <= 0) return null
+        val cover = obj.optString("cover", "")
+        return VideoModel(
+            aid = aid,
+            bvid = obj.optString("bvid", ""),
+            title = obj.optString("title", ""),
+            pic = cover,
+            cover = cover,
+            duration = obj.optLong("duration", 0),
+            cid = obj.optLong("cid", 0),
+            pubDate = obj.optLong("pubdate", 0),
+            owner = obj.optJSONObject("author")?.let {
+                Owner(mid = it.optLong("mid", 0), name = it.optString("name", ""))
+            },
+            stat = obj.optJSONObject("stat")?.let {
+                Stat(
+                    view = it.optLong("view", 0),
+                    danmaku = it.optLong("danmaku", 0),
+                    like = it.optLong("like", 0)
+                )
+            },
+            trackId = obj.optString("trackid", ""),
+            goto = "av"
         )
-        val json = BiliClient.getJson(url)
-        BiliClient.checkResponse(json, "pgcSeasonRank")
-        val data = json.optJSONObject("data") ?: return emptyList()
-        val list = data.optJSONArray("list") ?: return emptyList()
-        return (0 until list.length()).mapNotNull { idx ->
-            runCatching { VideoModel.fromPgcSeasonJson(list.getJSONObject(idx)) }
-                .onFailure { AppLog.w(TAG, "pgcSeasonRank parse item failed: ${it.message}") }
-                .getOrNull()
-        }
     }
 
     suspend fun related(aid: Long?, bvid: String?): List<VideoModel> {

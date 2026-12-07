@@ -1,6 +1,5 @@
 package com.myblbl.feature.me
 
-import com.myblbl.core.ui.focus.TabContentFocusTarget
 import com.myblbl.core.ui.tab.HomeTabPage
 
 /**

@@ -9,9 +9,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.RecyclerView
 import com.myblbl.model.video.VideoModel
-import com.myblbl.ui.adapter.PgcSeriesGridAdapter
 import com.myblbl.ui.adapter.VideoAdapter
-import com.myblbl.core.ui.base.BaseAdapter
 import com.myblbl.core.ui.base.BaseListFragment
 import com.myblbl.core.ui.base.adaptiveSpanCount
 import com.myblbl.core.common.content.ContentFilter
@@ -27,15 +25,13 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
         private const val TAG = "CategoryFocus"
         private const val ARG_CATEGORY_ID = "category_id"
         private const val ARG_CATEGORY_NAME = "category_name"
-        private const val ARG_IS_PGC = "is_pgc"
         private const val CACHE_TTL_MS = 20 * 60 * 1000L
 
-        fun newInstance(categoryId: Int, categoryName: String, isPgc: Boolean = false): CategoryListFragment {
+        fun newInstance(categoryId: Int, categoryName: String): CategoryListFragment {
             val fragment = CategoryListFragment()
             val args = Bundle()
             args.putInt(ARG_CATEGORY_ID, categoryId)
             args.putString(ARG_CATEGORY_NAME, categoryName)
-            args.putBoolean(ARG_IS_PGC, isPgc)
             fragment.arguments = args
             return fragment
         }
@@ -43,7 +39,8 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
 
     private val viewModel: CategoryViewModel by viewModel()
     private var categoryId: Int = 0
-    private var isPgc: Boolean = false
+    private var pendingRestoreScrollFromCache: Boolean = false
+    private var lastFocusedItemKey: String? = null
     override val deferSwipeRefreshUntilFirstDraw: Boolean = true
     override val autoLoad: Boolean = false
     override val enableLoadMoreFocusController: Boolean = false
@@ -52,65 +49,51 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         categoryId = arguments?.getInt(ARG_CATEGORY_ID) ?: 0
-        isPgc = arguments?.getBoolean(ARG_IS_PGC, false) ?: false
     }
 
-    override fun createAdapter(): BaseAdapter<VideoModel, *> {
-        // PGC 板块用首页番剧栏同款剧集海报卡（cell_series：3:4 封面+标题+更新进度），
-        // 其他分区保持通用视频卡（VideoAdapter）
-        return if (isPgc) {
-            PgcSeriesGridAdapter(
-                onItemClick = ::onVideoClick,
-                onTopEdgeUp = ::focusTopTab,
-                onLeftEdge = ::switchToPrevCategoryTab,
-                onRightEdge = ::switchToNextCategoryTab,
-                onBottomEdgeDown = ::keepCurrentFocus,
-                onItemFocusedWithView = { view, position ->
-                    tvFocusController?.onItemFocused(view, position)
-                },
-                onItemDpad = { view, keyCode, event ->
-                    tvFocusController?.handleKey(view, keyCode, event) == true
-                },
-                onItemsChanged = {
-                    notifyTvListDataChanged(TvDataChangeReason.REMOVE_ITEM)
-                }
-            )
-        } else {
-            VideoAdapter(
-                onItemClick = ::onVideoClick,
-                onTopEdgeUp = ::focusTopTab,
-                onLeftEdge = ::switchToPrevCategoryTab,
-                onRightEdge = ::switchToNextCategoryTab,
-                onBottomEdgeDown = ::keepCurrentFocus,
-                onItemFocusedWithView = { view, position ->
-                    tvFocusController?.onItemFocused(view, position)
-                },
-                onItemDpad = { view, keyCode, event ->
-                    tvFocusController?.handleKey(view, keyCode, event) == true
-                },
-                onItemsChanged = {
-                    notifyTvListDataChanged(TvDataChangeReason.REMOVE_ITEM)
-                }
-            )
-        }
+    override fun createAdapter(): VideoAdapter {
+        return VideoAdapter(
+            onItemClick = ::onVideoClick,
+            onTopEdgeUp = ::focusTopTab,
+            onLeftEdge = ::switchToPrevCategoryTab,
+            onRightEdge = ::switchToNextCategoryTab,
+            onBottomEdgeDown = ::keepCurrentFocus,
+            onItemFocusedWithView = { view, position ->
+                tvFocusController?.onItemFocused(view, position)
+                lastFocusedItemKey = adapter?.stableKeyAt(position)
+            },
+            onItemDpad = { view, keyCode, event ->
+                tvFocusController?.handleKey(view, keyCode, event) == true
+            },
+            onItemsChanged = {
+                notifyTvListDataChanged(TvDataChangeReason.REMOVE_ITEM)
+            }
+        )
     }
 
-    // 剧集海报卡 3:4 竖版比视频卡窄，列数更密（对齐首页番剧栏 屏宽1/7 的卡宽观感）
-    override fun getSpanCount(): Int =
-        if (isPgc) resources.adaptiveSpanCount(base = 7, wide = 9) else resources.adaptiveSpanCount()
+    override fun getSpanCount(): Int = resources.adaptiveSpanCount()
 
     override fun loadData(page: Int) {
-        if (viewModel.loading.value) {
-            return
+        if (page <= 1) {
+            if (viewModel.loading.value) {
+                return
+            }
+            pendingRestoreScrollFromCache = false
+            lastFocusedItemKey = null
+            hasMore = true
+            isLoading = true
+            showLoading(true)
+            viewModel.clearError()
+            viewModel.loadCategoryVideos(categoryId, forceRefresh = true)
+        } else {
+            // 追加下一批（滚到底由基类 checkLoadMore 触发）：不弹大圈，
+            // 失败 ViewModel 静默且游标不前进，继续滚动自然重试
+            if (viewModel.loadingMore.value || viewModel.loading.value) {
+                return
+            }
+            isLoading = true
+            viewModel.loadMore(categoryId)
         }
-        hasMore = false
-        isLoading = true
-        showLoading(true)
-        viewModel.clearError()
-        viewModel.loadCategoryVideos(categoryId, isPgc, forceRefresh = true)
-    }
-
-    override fun checkLoadMore() {
     }
 
     override fun initView() {
@@ -124,13 +107,16 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
     private fun installFocusDebugListeners() {
         val rootView = view ?: return
         globalFocusListener = ViewTreeObserver.OnGlobalFocusChangeListener { oldFocus, newFocus ->
+            if (!AppLog.isEnabled) return@OnGlobalFocusChangeListener
             val rv = recyclerView ?: return@OnGlobalFocusChangeListener
             val oldPos = oldFocus?.let { rv.findContainingItemView(it) }?.let { rv.getChildAdapterPosition(it) }
             val newPos = newFocus?.let { rv.findContainingItemView(it) }?.let { rv.getChildAdapterPosition(it) }
-            val oldDesc = oldFocus?.let { viewId(it) } ?: "null"
-            val newDesc = newFocus?.let { viewId(it) } ?: "null"
             if (oldPos != null || newPos != null) {
-                AppLog.d(TAG, "focusChange: $oldDesc(pos=$oldPos) → $newDesc(pos=$newPos)")
+                AppLog.d(TAG) {
+                    val oldDesc = oldFocus?.let { viewId(it) } ?: "null"
+                    val newDesc = newFocus?.let { viewId(it) } ?: "null"
+                    "focusChange: $oldDesc(pos=$oldPos) → $newDesc(pos=$newPos)"
+                }
             }
         }
         rootView.viewTreeObserver.addOnGlobalFocusChangeListener(globalFocusListener)
@@ -153,8 +139,13 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
         return "${view.javaClass.simpleName}($idName)"
     }
 
+    override fun onPause() {
+        saveCurrentScrollState()
+        super.onPause()
+    }
 
     override fun onDestroyView() {
+        saveCurrentScrollState()
         globalFocusListener?.let {
             view?.viewTreeObserver?.removeOnGlobalFocusChangeListener(it)
         }
@@ -166,6 +157,41 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
         super.onDestroyView()
     }
 
+    private fun saveCurrentScrollState() {
+        if (pendingRestoreScrollFromCache) return
+        val rv = recyclerView ?: return
+        val lm = layoutManager ?: return
+        if ((adapter?.contentCount() ?: 0) <= 0) return
+        val firstPos = lm.findFirstVisibleItemPosition()
+        if (firstPos == RecyclerView.NO_POSITION) return
+        val firstView = lm.findViewByPosition(firstPos)
+        val offset = firstView?.let { it.top - rv.paddingTop } ?: 0
+        viewModel.saveScrollState(
+            rid = categoryId,
+            firstVisiblePosition = firstPos,
+            firstVisibleOffset = offset,
+            focusedItemKey = lastFocusedItemKey
+        )
+    }
+
+    private fun restoreScrollStateFromCache(itemCount: Int) {
+        if (itemCount <= 0) return
+        val state = viewModel.getScrollState(categoryId) ?: return
+        lastFocusedItemKey = state.focusedItemKey
+        if (state.firstVisiblePosition > 0 || state.firstVisibleOffset != 0) {
+            val targetPos = state.firstVisiblePosition.coerceIn(0, itemCount - 1)
+            // 仅恢复视觉滚动位置，严禁调用 requestFocus() 抢占停留在顶部 TabLayout 的焦点；
+            // 用户按 DOWN 进入内容区时由 focusNearestVisibleContent 自然落焦到可见区域。
+            layoutManager?.scrollToPositionWithOffset(targetPos, state.firstVisibleOffset)
+        }
+    }
+
+    override fun scrollToTop() {
+        pendingRestoreScrollFromCache = false
+        lastFocusedItemKey = null
+        super.scrollToTop()
+    }
+
     override fun initObserver() {
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -173,12 +199,20 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
                     val videos = ContentFilter.filterVideos(requireContext(), rawVideos)
                     isLoading = false
                     setRefreshing(false)
-                    val currentItemCount = adapter?.contentCount() ?: 0
-                    if (currentItemCount == videos.size && currentItemCount > 0) {
-                        return@collectLatest
+                    // 推荐流语义：刷新后条数与现列表一致（每批条数固定）是常态且内容已换，
+                    // 必须重设列表——旧排行榜「条数一致不重设」的提前返回分支已随数据源下线
+                    adapter?.setData(videos) {
+                        if (!isAdded || view == null) return@setData
+                        if (pendingRestoreScrollFromCache && videos.isNotEmpty()) {
+                            pendingRestoreScrollFromCache = false
+                            restoreScrollStateFromCache(videos.size)
+                        } else if (pendingRestoreScrollFromCache && viewModel.hasLoaded.value && !viewModel.loading.value) {
+                            pendingRestoreScrollFromCache = false
+                        }
                     }
-                    adapter?.setData(videos)
                     notifyTvListDataChanged(TvDataChangeReason.REPLACE_PRESERVE_ANCHOR)
+                    // 到底后停用基类滚动的加载更多触发
+                    hasMore = viewModel.hasMoreToLoad(categoryId)
                     if (videos.isEmpty() && viewModel.hasLoaded.value && !viewModel.loading.value) {
                         showEmpty()
                     } else {
@@ -192,18 +226,30 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
         viewLifecycleOwner.lifecycleScope.launch {
             viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.loading.collectLatest { loading ->
-                    if (loading && adapter?.itemCount == 0) {
-                        showContent()
-                        showLoading(true)
-                    }
-                    if (!loading) {
-                        // 兜底复位：排行榜短时间内内容不变时，videos StateFlow 因 equals
-                        // 相同不再发射，只依赖 videos collector 的收圈/复位逻辑全部失联，
-                        // 会出现下拉刷新后转圈永远不消失、isLoading 卡死。加载结束信号
-                        // （loading true→false 必发射）统一在这里收尾。
+                    if (loading) {
+                        if (adapter?.itemCount == 0) {
+                            showContent()
+                            showLoading(true)
+                        }
+                    } else {
+                        // 大圈收尾统一由 loading=false 驱动：两次拉取内容完全一致时 StateFlow
+                        // 值去重不发射 videos，上面那条 collectLatest 不会跑，圈收不掉；
+                        // 同时清 isLoading 残留，避免 onTabSelected 被永远早退
                         isLoading = false
-                        setRefreshing(false)
                         showLoading(false)
+                    }
+                }
+            }
+        }
+
+        viewLifecycleOwner.lifecycleScope.launch {
+            viewLifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // 追加加载收尾：清 isLoading 让基类 checkLoadMore 可再触发，
+                // 并按 ViewModel 的到底判定同步 hasMore（失败时保持 true=可重试）
+                viewModel.loadingMore.collectLatest { loadingMore ->
+                    if (!loadingMore) {
+                        isLoading = false
+                        hasMore = viewModel.hasMoreToLoad(categoryId)
                     }
                 }
             }
@@ -215,6 +261,8 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
                     if (!error.isNullOrBlank()) {
                         isLoading = false
                         setRefreshing(false)
+                        // 大圈 addView 在根布局末尾（Z 序最顶层），不关会盖住 error 视图的重试按钮
+                        showLoading(false)
                         showError(error)
                         viewModel.clearError()
                     }
@@ -224,13 +272,6 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
     }
 
     private fun onVideoClick(video: VideoModel) {
-        // PGC 条目（season 级）进剧集详情页选集，与首页番剧/影视 lane 行为一致
-        if (video.isPgc && video.playbackSeasonId > 0L) {
-            openInHostContainer(
-                com.myblbl.feature.series.SeriesDetailFragment.newInstance(video.playbackSeasonId)
-            )
-            return
-        }
         VideoRouteNavigator.openVideo(
             context = requireContext(),
             video = video,
@@ -249,7 +290,20 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
         if (!isAdded || view == null || viewModel.loading.value || isLoading) {
             return
         }
-        if (adapter?.itemCount == 0 || viewModel.isCacheStale(categoryId, isPgc, CACHE_TTL_MS)) {
+        if (adapter?.itemCount == 0) {
+            if (viewModel.isCacheStale(categoryId, CACHE_TTL_MS)) {
+                pendingRestoreScrollFromCache = false
+                loadData(1)
+            } else {
+                // 离屏 tab 的 Fragment 被 ViewPager2 销毁重建（列表空），但静态缓存里已有
+                // 该分区已加载的全部批次且未过期：直接回放，不发请求——推荐流每次内容
+                // 都变，重拉会导致「切个 tab 卡片全换」（旧排行榜数据确定感知不到这一点）
+                pendingRestoreScrollFromCache = true
+                viewModel.loadCategoryVideos(categoryId, forceRefresh = false)
+            }
+            return
+        }
+        if (viewModel.isCacheStale(categoryId, CACHE_TTL_MS)) {
             loadData(1)
         }
     }
@@ -322,4 +376,5 @@ class CategoryListFragment : BaseListFragment<VideoModel>(), com.myblbl.ui.activ
 
     override fun onVideoBlocked(aid: Long, bvid: String) {
         (adapter as? VideoAdapter)?.removeByVideoId(aid, bvid)
-    }}
+    }
+}

@@ -130,7 +130,20 @@ android {
         }
     }
 
+    androidResources {
+        // 只保留中英资源：依赖库自带 80+ 语言各 ~147 条 arsc 条目（vi/ur/tr/ta...），
+        // 剔除后 arsc 显著缩水。简中=values 默认目录不受影响；zh-rTW 必须显式列出
+        // （只写 zh 不会连带保留区域变体，实测滤丢繁中）；App 内三语显示另走 SettingLabels
+        localeFilters += listOf("zh", "zh-rTW", "en")
+    }
+
     packaging {
+        // so 在 APK 内 deflate 压缩存储（默认 Stored 零压缩，6.4MB so 全额占体积，
+        // 其中 wasm2c 数据段高冗余压缩率最好）；代价=安装后磁盘双份 + 首装稍慢。
+        // minSdk 23 满足门槛。下载体积敏感的 TV 盒子场景划算。
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/DEPENDENCIES",
@@ -150,6 +163,12 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        // JVM 单测里 android.util.Log 等框架桩返回默认值而非抛异常
+        //（HongguoDeviceRegister.registerDevice 的日志曾炸掉联网冒烟测试）
+        unitTests.isReturnDefaultValues = true
     }
     
     buildFeatures {
@@ -281,15 +300,12 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.4.0")
     implementation("androidx.viewpager2:viewpager2:1.1.0")
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
-    implementation("androidx.preference:preference-ktx:1.2.1")
-    // 在 Application 阶段后台异步 inflate activity_main，避免主线程 setContentView 走慢 inflate 路径。
-    implementation("androidx.asynclayoutinflater:asynclayoutinflater:1.0.0")
     implementation("androidx.datastore:datastore-preferences:1.1.4")
     // B站 app 端 gRPC（热门官方接口 grpc.biliapi.net），lite 版控制体积
     implementation("io.grpc:grpc-okhttp:1.72.0")
     implementation("io.grpc:grpc-protobuf-lite:1.72.0")
     implementation("io.grpc:grpc-stub:1.72.0")
-    implementation("com.google.protobuf:protobuf-javalite:3.25.5")
+    implementation("com.google.protobuf:protobuf-javalite:3.25.5") // 同时服务 gRPC 与弹幕 proto 解析
     implementation("javax.annotation:javax.annotation-api:1.3.2")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -308,6 +324,8 @@ dependencies {
     implementation("androidx.media3:media3-database:1.9.3")
     implementation("androidx.media3:media3-exoplayer-dash:1.9.3")
     implementation("androidx.media3:media3-exoplayer-hls:1.9.3")
+    // 媒体会话 + 前台服务后台播放（PlaybackService / MediaSessionService）
+    implementation("androidx.media3:media3-session:1.9.3")
 
     // FFmpeg 音频软解扩展（Jellyfin 预编译，跟随 media3 1.9 系列）：
     // EXTENSION_RENDERER_MODE_PREFER 下自动优先接管——多数手机无 AC-3/EAC3 系统解码器
@@ -325,19 +343,14 @@ dependencies {
     // 协程
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
-    // Android TV
-    implementation("androidx.leanback:leanback:1.0.0")
-    implementation("androidx.leanback:leanback-preference:1.0.0")
-
-    // Protobuf (弹幕解析)
-    implementation("com.google.protobuf:protobuf-javalite:3.24.0")
-
     // 二维码解析
     implementation("com.google.zxing:core:3.5.2")
 
     testImplementation("junit:junit:4.13.2")
     // 纯 JVM 单测中 stub Context 等含 final 方法的 Android 类（mockable jar 无法被子类覆写）
     testImplementation("org.mockito:mockito-core:5.14.2")
+    // 纯 JVM 单测用真 org.json（android.jar 里的 org.json 是抛异常的 stub）
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.1.5")
 }

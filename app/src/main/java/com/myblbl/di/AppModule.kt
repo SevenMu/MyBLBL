@@ -23,6 +23,7 @@ import com.myblbl.repository.SearchRepository
 import com.myblbl.repository.SeriesRepository
 import com.myblbl.repository.UserRepository
 import com.myblbl.repository.VideoRepository
+import com.myblbl.feature.category.CategoryFeedRepository
 import com.myblbl.feature.category.CategoryViewModel
 import com.myblbl.feature.dynamic.DynamicViewModel
 import com.myblbl.feature.home.HotViewModel
@@ -90,6 +91,7 @@ val repositoryModule = module {
     single { RecommendFeedRepository(androidContext()) }
     single { HotFeedRepository() }
     single { HomeLaneFeedRepository(get()) }
+    single { CategoryFeedRepository() }
 }
 
 @OptIn(UnstableApi::class)
@@ -102,7 +104,7 @@ val viewModelModule = module {
     viewModel { MainNavigationViewModel(get()) }
     viewModel { VideoPlayerViewModel(get(), get(), get(), get(), get(), get(), get(named("noCookie")), get(), androidContext(), get()) }
     viewModel { CategoryViewModel(get()) }
-    viewModel { DynamicViewModel(get()) }
+    viewModel { DynamicViewModel(get(), get()) }
     viewModel { LiveViewModel(get(), androidContext()) }
     viewModel { LiveListViewModel(get()) }
     viewModel { LiveRecommendViewModel(get()) }

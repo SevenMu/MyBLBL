@@ -1030,7 +1030,7 @@ static u32 cmg_replay_official_trace_locked(const char* native_trace,
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_probeRuntime(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_probeRuntime(JNIEnv* env, jclass clazz) {
   char result[224];
   u32 update_tag = 0;
   int init_trap = 0;
@@ -1054,7 +1054,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_probeRuntime(JNIEnv* env, jclass
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureRuntimeForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_configureRuntimeForProbe(
     JNIEnv* env, jclass clazz, jstring player_tag, jint update_tag) {
   const char* tag_chars;
   (void) clazz;
@@ -1081,7 +1081,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureRuntimeForProbe(
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureLocationForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_configureLocationForProbe(
     JNIEnv* env, jclass clazz, jstring href) {
   const char* href_chars;
   (void) clazz;
@@ -1102,7 +1102,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureLocationForProbe(
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_initializeRuntimeForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_initializeRuntimeForProbe(JNIEnv* env, jclass clazz) {
   jboolean result;
   (void) env;
   (void) clazz;
@@ -1113,7 +1113,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_initializeRuntimeForProbe(JNIEnv
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetRuntimeForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_resetRuntimeForProbe(JNIEnv* env, jclass clazz) {
   (void) env;
   (void) clazz;
   pthread_mutex_lock(&g_lock);
@@ -1122,7 +1122,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetRuntimeForProbe(JNIEnv* env
 }
 
 JNIEXPORT jint JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_getPlayerInitResultForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_getPlayerInitResultForProbe(JNIEnv* env, jclass clazz) {
   jint result;
   (void) env;
   (void) clazz;
@@ -1133,7 +1133,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_getPlayerInitResultForProbe(JNIE
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setClockForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_setClockForProbe(
     JNIEnv* env, jclass clazz, jlong epoch_millis) {
   (void) env;
   (void) clazz;
@@ -1143,7 +1143,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setClockForProbe(
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_clearClockForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_clearClockForProbe(JNIEnv* env, jclass clazz) {
   (void) env;
   (void) clazz;
   pthread_mutex_lock(&g_lock);
@@ -1152,7 +1152,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_clearClockForProbe(JNIEnv* env, 
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setPlayerTagForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_setPlayerTagForProbe(
     JNIEnv* env, jclass clazz, jstring player_tag) {
   const char* tag_chars;
   (void) clazz;
@@ -1170,7 +1170,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setPlayerTagForProbe(
 }
 
 JNIEXPORT jint JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_updateSessionForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_updateSessionForProbe(JNIEnv* env, jclass clazz) {
   u32 update_tag = 0;
   int trap;
   (void) env;
@@ -1194,7 +1194,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_updateSessionForProbe(JNIEnv* en
 }
 
 JNIEXPORT jint JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_replayOfficialTraceForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_replayOfficialTraceForProbe(
     JNIEnv* env, jclass clazz, jstring native_trace, jstring update_trace,
     jlong update_base_time_ms, jint clock_offset_ms) {
   const char* native_chars = NULL;
@@ -1227,7 +1227,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_replayOfficialTraceForProbe(
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_touchActiveForProbe(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_touchActiveForProbe(JNIEnv* env, jclass clazz) {
   int trap;
   (void) env;
   (void) clazz;
@@ -1244,7 +1244,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_touchActiveForProbe(JNIEnv* env,
 }
 
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setUpdateTagForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_setUpdateTagForProbe(
     JNIEnv* env, jclass clazz, jint update_tag) {
   (void) env;
   (void) clazz;
@@ -1262,7 +1262,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_setUpdateTagForProbe(
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_decodeNalForProbe(
     JNIEnv* env, jclass clazz, jbyteArray input, jboolean live, jboolean run_steps) {
   jsize length;
   jbyte* input_bytes;
@@ -1406,7 +1406,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalForProbe(
  * therefore cannot be written in place.
  */
 JNIEXPORT jint JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalRangeInPlace(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_decodeNalRangeInPlace(
     JNIEnv* env, jclass clazz, jbyteArray input, jint offset, jint length,
     jboolean live, jboolean run_steps) {
   jsize array_length;
@@ -1536,7 +1536,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalRangeInPlace(
 }
 
 JNIEXPORT jbyteArray JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalSingleStepForProbe(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_decodeNalSingleStepForProbe(
     JNIEnv* env, jclass clazz, jbyteArray input, jboolean live, jint step) {
   jsize length;
   jbyte* input_bytes;
@@ -1641,7 +1641,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decodeNalSingleStepForProbe(
   return output;
 }
 
-/* ============================ 段级状态机（MyTVB 接入层） ============================
+/* ============================ 段级状态机（MyBLBL 接入层） ============================
  * 参考 nTv HlsProxyServer.decryptYangshipinTransportStream / decryptPesNals 的 Java
  * 实现下沉到 C：每个 TS 段整体重启 wasm runtime；段内每个受控 NAL 前推进会话
  * （服务器校准时钟 + UpdatePlayer）；SPS(type7) 探测加密位并仅推进状态（输出丢弃）；
@@ -2225,7 +2225,7 @@ static void cmg_decrypt_live_segment_locked(uint8_t* ts, int ts_length) {
  * 播放页 href。已初始化的 runtime 立即作废（tag 变更后旧状态不可复用）。
  */
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureSession(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_configureSession(
     JNIEnv* env, jclass clazz, jstring player_tag, jlong clock_offset_ms,
     jstring location_href) {
   const char* tag_chars = NULL;
@@ -2268,7 +2268,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_configureSession(
 
 /* 切台/退出：整体复位（含 forced 配置）。 */
 JNIEXPORT void JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass clazz) {
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass clazz) {
   (void) env;
   (void) clazz;
   pthread_mutex_lock(&g_lock);
@@ -2294,7 +2294,7 @@ Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_resetSession(JNIEnv* env, jclass
 /* 段级入口：每段先整体重启 runtime，再走有状态 NAL 机。原地改写；
  * 返回 JNI_FALSE 仅当会话未配置。无视频 PID 的段透传。 */
 JNIEXPORT jboolean JNICALL
-Java_com_mytvb_feature_cctv_cmg_CmgNativeBridge_decryptLiveSegment(
+Java_com_myblbl_feature_cctv_cmg_CmgNativeBridge_decryptLiveSegment(
     JNIEnv* env, jclass clazz, jbyteArray transport_stream) {
   jsize length;
   jbyte* bytes;

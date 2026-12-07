@@ -41,17 +41,21 @@ internal class SeamlessDashMediaSourceFactory(
         val routeFactories = LinkedHashMap<String, DataSource.Factory>()
         val cdnStates = ArrayList<VideoPlayerCdnFailoverState>()
 
-        fun routeFactoryFor(urls: List<String>): DataSource.Factory {
-            // 同 VideoPlayerDashMediaSourceFactory 口径：候选按构建时刻最新健康分+TTFB 排序，
-            // open 失败的轮换顺序吃到最新降权。路由 key 仍用 representation.baseUrl 原值，不受影响。
-            val candidates = CdnLatencyProfile.sortUrlsByLatency(
-                urls
-                    .map(urlNormalizer)
-                    .filter { it.isNotBlank() }
-                    .distinct()
-            )
+        fun routeFactoryFor(urls: List<String>, bitrateBps: Long, isVideoStream: Boolean): DataSource.Factory {
+            // 候选顺序直接沿用目录里的结果：buildSeamlessCatalog 刚按最新画像排过，且与本函数
+            // 在同一协程内紧邻执行，画像不会变。此前这里对每个档位再排一次，十几个档位
+            // 重复排十几遍，是点击到 prepare 之间那段盲区里最贵的一部分。需要吃到新画像的
+            // 重建路径（rebuildPlayback）会重新走 buildSeamlessCatalog，语义不丢。
+            val candidates = urls
+                .map(urlNormalizer)
+                .filter { it.isNotBlank() }
+                .distinct()
             if (candidates.size <= 1) return baseDataSourceFactory
-            val state = VideoPlayerCdnFailoverState(candidates = candidates.map(Uri::parse))
+            val state = VideoPlayerCdnFailoverState(
+                candidates = candidates.map(Uri::parse),
+                streamBitrateBps = bitrateBps,
+                isVideoStream = isVideoStream
+            )
             cdnStates.add(state)
             return VideoPlayerCdnFailoverDataSourceFactory(
                 upstreamFactory = baseDataSourceFactory,
@@ -61,11 +65,13 @@ internal class SeamlessDashMediaSourceFactory(
 
         catalog.options.forEach { option ->
             val urls = listOf(option.representation.baseUrl) + option.representation.backupUrls
-            routeFactories[canonicalUriKey(option.representation.baseUrl)] = routeFactoryFor(urls)
+            routeFactories[canonicalUriKey(option.representation.baseUrl)] =
+                routeFactoryFor(urls, option.representation.bandwidth, isVideoStream = true)
         }
         catalog.audioRepresentation?.let { audio ->
             val urls = listOf(audio.baseUrl) + audio.backupUrls
-            routeFactories[canonicalUriKey(audio.baseUrl)] = routeFactoryFor(urls)
+            routeFactories[canonicalUriKey(audio.baseUrl)] =
+                routeFactoryFor(urls, audio.bandwidth, isVideoStream = false)
         }
 
         val routedFactory = SeamlessDataSourceFactory(

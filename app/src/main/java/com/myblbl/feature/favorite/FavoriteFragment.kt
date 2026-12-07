@@ -16,12 +16,12 @@ import com.myblbl.R
 import com.myblbl.databinding.FragmentFavoriteBinding
 import com.myblbl.event.AppEventHub
 import com.myblbl.network.session.SessionStateRepository
+import com.myblbl.network.userHttpMessage
 import com.myblbl.repository.UserRepository
 import com.myblbl.repository.FavoriteRepository
 import com.myblbl.ui.adapter.FavoriteFolderAdapter
 import com.myblbl.ui.fragment.main.MainNavigationViewModel
 import com.myblbl.core.ui.base.BaseFragment
-import com.myblbl.feature.me.MeFragment
 import com.myblbl.feature.me.MeTabPage
 import com.myblbl.core.ui.layout.WrapContentGridLayoutManager
 import com.myblbl.core.ui.decoration.GridSpacingItemDecoration
@@ -40,6 +40,7 @@ import com.myblbl.core.ui.refresh.SwipeRefreshHelper
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
@@ -49,6 +50,9 @@ class FavoriteFragment : BaseFragment<FragmentFavoriteBinding>(), MeTabPage {
     companion object {
         private const val ARG_EMBEDDED = "embedded"
         private const val FOLDERS_CACHE_TTL_MS = 10 * 60 * 1000L
+
+        /** 补封面走 fav/resource/list（正是风控 412 命中的接口），多夹时串行且留间隔，避免瞬间连发 */
+        private const val FOLDER_COVER_HYDRATE_INTERVAL_MS = 250L
 
         fun newInstance() = FavoriteFragment()
 
@@ -177,6 +181,9 @@ class FavoriteFragment : BaseFragment<FragmentFavoriteBinding>(), MeTabPage {
     override fun onDestroyView() {
         tvFocusController?.release()
         tvFocusController = null
+        binding.recyclerViewFavorite.adapter = null
+        binding.recyclerViewFavorite.layoutManager = null
+        swipeRefreshLayout = null
         super.onDestroyView()
     }
 
@@ -324,10 +331,10 @@ class FavoriteFragment : BaseFragment<FragmentFavoriteBinding>(), MeTabPage {
                 }
             }.onFailure { e ->
                 binding.tvEmpty.visibility = View.VISIBLE
-                binding.tvEmpty.text = e.message ?: getString(R.string.net_error)
+                binding.tvEmpty.text = e.userHttpMessage(requireContext())
                 binding.recyclerViewFavorite.visibility = View.GONE
                 requestFallbackFocus()
-                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.message))
+                AppToast.show(requireContext(), getString(R.string.load_failed_format, e.userHttpMessage(requireContext())))
             }
         }
     }
@@ -350,10 +357,11 @@ class FavoriteFragment : BaseFragment<FragmentFavoriteBinding>(), MeTabPage {
             return
         }
         coverHydrationJob = lifecycleScope.launch {
-            pendingFolders.forEach { folder ->
+            pendingFolders.forEachIndexed { index, folder ->
                 if (!isActive) {
                     return@launch
                 }
+                if (index > 0) delay(FOLDER_COVER_HYDRATE_INTERVAL_MS)
                 favoriteRepository.getFavoriteFolderDetail(folder.id, 1, 1)
                     .onSuccess { response ->
                         if (!response.isSuccess) {
@@ -556,6 +564,6 @@ class FavoriteFragment : BaseFragment<FragmentFavoriteBinding>(), MeTabPage {
         if (folderId <= 0L || coverUrl.isBlank()) {
             return
         }
-        appSettings.putStringAsync("fav$folderId", coverUrl)
+        appSettings.putStringBlocking("fav$folderId", coverUrl)
     }
 }
